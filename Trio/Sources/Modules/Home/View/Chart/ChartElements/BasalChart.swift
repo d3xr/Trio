@@ -1,6 +1,15 @@
 import Charts
+import CoreData
 import Foundation
 import SwiftUI
+
+private struct TempBasalChartSignature: Equatable {
+    let id: NSManagedObjectID
+    let timestamp: Date?
+    let duration: Int16
+    let rate: Decimal?
+    let isScheduled: Bool
+}
 
 struct BasalProfile: Hashable {
     let amount: Double
@@ -16,6 +25,18 @@ struct BasalProfile: Hashable {
 }
 
 extension MainChartCanvas {
+    private var tempBasalSignatures: [TempBasalChartSignature] {
+        state.tempBasals.map {
+            TempBasalChartSignature(
+                id: $0.objectID,
+                timestamp: $0.timestamp,
+                duration: $0.tempBasal?.duration ?? 0,
+                rate: $0.tempBasal?.rate?.decimalValue,
+                isScheduled: $0.tempBasal?.isScheduledBasal ?? false
+            )
+        }
+    }
+
     var basalChart: some View {
         // Use the full series for the scale, even when the peak is outside the visible window.
         let bars = preparedTempBasals
@@ -27,7 +48,7 @@ extension MainChartCanvas {
                 drawTempBasals(bars, top: top)
                 drawBasalProfile(profiles, top: top)
                 drawSuspensions(profiles, top: top)
-            }.onChange(of: state.tempBasals) {
+            }.onChange(of: tempBasalSignatures) {
                 calculateBasals()
                 calculateTempBasals()
             }

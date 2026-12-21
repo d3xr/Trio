@@ -96,7 +96,23 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
 
     /// Enforce mutual exclusion on calls to glucoseStoreAndHeartDecision without blocking threads.
     private let glucosePipelineGate = GlucosePipelineGate()
+    private let sourceGenerationLock = NSLock()
+    private var sourceGeneration: UInt64 = 0
     private static let heartbeatGlucoseFetchTimeout: TimeInterval = 12
+
+    private func currentSourceGeneration() -> UInt64 {
+        sourceGenerationLock.lock()
+        defer { sourceGenerationLock.unlock() }
+        return sourceGeneration
+    }
+
+    @discardableResult
+    private func bumpSourceGeneration() -> UInt64 {
+        sourceGenerationLock.lock()
+        defer { sourceGenerationLock.unlock() }
+        sourceGeneration &+= 1
+        return sourceGeneration
+    }
 
     var shouldSyncToRemoteService: Bool {
         guard let cgmManager = cgmManager else {
@@ -125,19 +141,21 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     private func subscribe() {
         timer.publisher
             .receive(on: processQueue)
-            .flatMap { [self] _ -> AnyPublisher<[BloodGlucose], Never> in
+            .flatMap { [self] _ -> AnyPublisher<(UInt64, [BloodGlucose]), Never> in
                 debug(.nightscout, "FetchGlucoseManager timer heartbeat")
+                let generation = self.currentSourceGeneration()
                 if let glucoseSource = self.glucoseSource {
-                    return glucoseSource.fetch(self.timer).eraseToAnyPublisher()
+                    return glucoseSource.fetch(self.timer).map { (generation, $0) }.eraseToAnyPublisher()
                 } else {
                     return Empty(completeImmediately: false).eraseToAnyPublisher()
                 }
             }
-            .sink { [weak self] glucose in
+            .sink { [weak self] generation, glucose in
                 guard let self else { return }
                 debug(.nightscout, "FetchGlucoseManager callback sensor")
                 Task {
                     await self.glucosePipelineGate.withLock {
+                        guard self.currentSourceGeneration() == generation else { return }
                         let syncDate = self.glucoseStorage.syncDate()
                         do {
                             try await self.glucoseStoreAndHeartDecision(
@@ -164,8 +182,10 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     /// Combine pipeline CGM managers can send backfill glucose readings, which come
     /// right after a new glucose reading, typically.
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose]) {
+        let generation = currentSourceGeneration()
         Task {
             await glucosePipelineGate.withLock {
+                guard currentSourceGeneration() == generation else { return }
                 let syncDate = glucoseStorage.syncDate()
                 do {
                     try await glucoseStoreAndHeartDecision(
@@ -182,15 +202,16 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     func fetchGlucoseForPumpHeartbeat() async {
         let cgmProvidesHeartbeat = cgmGlucoseSourceType == .plugin && (cgmManager?.providesBLEHeartbeat ?? false)
         guard !cgmProvidesHeartbeat, let source = glucoseSource else { return }
-        var backgroundTaskID = startBackgroundTask(withName: "Pump Heartbeat Glucose Fetch")
-        defer { endBackgroundTaskSafely(&backgroundTaskID, taskName: "Pump Heartbeat Glucose Fetch") }
+        let generation = currentSourceGeneration()
 
         let readings = await Self.fetchWithTimeout(
             from: source,
+            timer: timer,
             timeout: Self.heartbeatGlucoseFetchTimeout
         )
         guard let readings, readings.isNotEmpty else { return }
         await glucosePipelineGate.withLock {
+            guard currentSourceGeneration() == generation else { return }
             let syncDate = glucoseStorage.syncDate()
             do {
                 try await glucoseStoreAndHeartDecision(
@@ -204,8 +225,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         }
     }
 
-    private static func fetchWithTimeout(
+    static func fetchWithTimeout(
         from source: GlucoseSource,
+        timer: DispatchTimer?,
         timeout: TimeInterval
     ) async -> [BloodGlucose]? {
         await withCheckedContinuation { continuation in
@@ -225,14 +247,20 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
                 sub?.cancel()
                 continuation.resume(returning: value)
             }
-            let timer = DispatchWorkItem { finish(nil) }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
-            let sub = source.fetch(nil)
+            let timeoutWork = DispatchWorkItem { finish(nil) }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+            let sub = source.fetch(timer)
                 .prefix(1)
-                .sink { values in
-                    timer.cancel()
-                    finish(values)
-                }
+                .sink(
+                    receiveCompletion: { _ in
+                        timeoutWork.cancel()
+                        finish(nil)
+                    },
+                    receiveValue: { values in
+                        timeoutWork.cancel()
+                        finish(values)
+                    }
+                )
             lock.lock()
             if finished {
                 lock.unlock()
@@ -292,6 +320,7 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     }
 
     @MainActor func deleteGlucoseSource() async {
+        bumpSourceGeneration()
         cgmManager = nil
         glucoseSource = nil
         settingsManager.settings.cgm = cgmDefaultModel.type
@@ -324,9 +353,12 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     func updateGlucoseSource(cgmGlucoseSourceType: CGMType, cgmGlucosePluginId: String, newManager: CGMManagerUI?) {
         // if changed, remove all calibrations
         if self.cgmGlucoseSourceType != cgmGlucoseSourceType || self.cgmGlucosePluginId != cgmGlucosePluginId {
+            bumpSourceGeneration()
             removeCalibrations()
             cgmManager = nil
             glucoseSource = nil
+        } else if newManager != nil {
+            bumpSourceGeneration()
         }
 
         self.cgmGlucoseSourceType = cgmGlucoseSourceType

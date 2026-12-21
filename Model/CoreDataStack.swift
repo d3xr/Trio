@@ -191,7 +191,7 @@ class CoreDataStack: ObservableObject {
             for objectID in changedObjectIDs {
                 guard let entityName = objectID.entity.name,
                       entityName == "BolusStored" || entityName == "TempBasalStored",
-                      let child = viewContext.registeredObject(for: objectID)
+                      let child = viewContext.registeredObject(for: objectID) ?? (try? viewContext.existingObject(with: objectID))
                 else { continue }
                 let parent: PumpEventStored?
                 if let bolus = child as? BolusStored {
@@ -201,7 +201,7 @@ class CoreDataStack: ObservableObject {
                 } else {
                     parent = nil
                 }
-                if let parent {
+                if let parent, viewContext.registeredObject(for: parent.objectID) != nil {
                     viewContext.refresh(parent, mergeChanges: true)
                     notifiedObjectIDs.insert(parent.objectID)
                 }

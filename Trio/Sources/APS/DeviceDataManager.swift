@@ -456,20 +456,20 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
                 heartbeat(date: Date())
                 return
             }
-            var heartbeatBGTask = startBackgroundTask(withName: "Pump BLE Heartbeat")
+            let heartbeatBGTask = startBackgroundTask(withName: "Pump BLE Heartbeat")
             Task { [weak self] in
                 await fetchGlucose.fetchGlucoseForPumpHeartbeat()
                 guard let self else {
-                    endBackgroundTaskSafely(&heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                    endBackgroundTaskOnce(heartbeatBGTask, taskName: "Pump BLE Heartbeat")
                     return
                 }
                 self.processQueue.async {
                     guard self.pumpManager === manager else {
-                        endBackgroundTaskSafely(&heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                        endBackgroundTaskOnce(heartbeatBGTask, taskName: "Pump BLE Heartbeat")
                         return
                     }
                     self.heartbeat(date: Date())
-                    endBackgroundTaskSafely(&heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                    endBackgroundTaskOnce(heartbeatBGTask, taskName: "Pump BLE Heartbeat")
                 }
             }
         }
