@@ -284,6 +284,7 @@ extension Home {
             let request = NSFetchRequest<PumpEventStored>(entityName: "PumpEventStored")
             request.sortDescriptors = [NSSortDescriptor(keyPath: \PumpEventStored.timestamp, ascending: true)]
             request.predicate = NSPredicate.pumpHistory(since: chartHistoryStartDate)
+            request.relationshipKeyPathsForPrefetching = ["bolus", "tempBasal"]
             request.fetchBatchSize = 30
             let controller = NSFetchedResultsController(
                 fetchRequest: request,
@@ -300,6 +301,7 @@ extension Home {
             let request = NSFetchRequest<PumpEventStored>(entityName: "PumpEventStored")
             request.sortDescriptors = [NSSortDescriptor(keyPath: \PumpEventStored.timestamp, ascending: false)]
             request.predicate = NSPredicate.lastPumpBolus
+            request.relationshipKeyPathsForPrefetching = ["bolus", "tempBasal"]
             request.fetchLimit = 1
             let controller = NSFetchedResultsController(
                 fetchRequest: request,
@@ -435,6 +437,11 @@ extension Home {
                 self.updateTempTargetRunsFromController()
             }
             reanchor(batteryController, with: NSPredicate.predicateFor30MinAgo) { self.updateBatteryFromController() }
+            reanchor(lastBolusController, with: NSPredicate.lastPumpBolus) { self.updateLastBolusFromController() }
+            reanchor(enactedDeterminationController, with: NSPredicate.enactedDetermination) {
+                self.updateEnactedDeterminationFromController()
+            }
+            reanchor(tddController, with: NSPredicate.predicateForOneDayAgo) { self.updateTDDFromController() }
         }
 
         @MainActor private func reanchor<T: NSFetchRequestResult>(

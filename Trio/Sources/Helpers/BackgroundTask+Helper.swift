@@ -1,5 +1,26 @@
 import UIKit
 
+/// Thread-safe holder so `beginBackgroundTask`'s expiration handler always sees
+/// the real identifier returned by UIKit rather than a pre-captured `.invalid`.
+private final class BackgroundTaskBox {
+    private let lock = NSLock()
+    var id: UIBackgroundTaskIdentifier = .invalid
+
+    func set(_ newID: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        id = newID
+        lock.unlock()
+    }
+
+    func take() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        let current = id
+        id = .invalid
+        lock.unlock()
+        return current
+    }
+}
+
 /// Ends a background task safely and ensures it is not called multiple times.
 ///
 /// - Parameter taskID: The background task identifier to be ended.
@@ -17,20 +38,15 @@ func endBackgroundTaskSafely(_ taskID: inout UIBackgroundTaskIdentifier, taskNam
 ///
 /// - Parameter name: The background task name.
 func startBackgroundTask(withName name: String) -> UIBackgroundTaskIdentifier {
-    // Use a local copy of the taskID for the expiration handler
-    let taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [taskID = UIBackgroundTaskIdentifier.invalid] in
-        // Create a new Task that takes the value of the taskID as a parameter
-        // and does not use the captured variable
-        Task { @MainActor in
-            // Since we can no longer change the original taskID,
-            // we simply end the Task with the given ID
-            if taskID != .invalid {
-                UIApplication.shared.endBackgroundTask(taskID)
-                debug(.default, "Background task '\(name)' ended in expiration handler.")
-            }
+    let box = BackgroundTaskBox()
+    let taskID = UIApplication.shared.beginBackgroundTask(withName: name) {
+        let current = box.take()
+        if current != .invalid {
+            UIApplication.shared.endBackgroundTask(current)
+            debug(.default, "Background task '\(name)' ended in expiration handler.")
         }
     }
-
+    box.set(taskID)
     debug(.default, "Background task '\(name)' started with ID: \(taskID)")
     return taskID
 }

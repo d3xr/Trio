@@ -184,10 +184,33 @@ class CoreDataStack: ObservableObject {
                 self.lastToken = transaction.token
             }
 
+            // Updating only BolusStored/TempBasalStored fields does not dirty the parent
+            // PumpEventStored row in SQLite, so NSFetchedResultsController/FetchRequest
+            // watching PumpEventStored can stay stale until the parent is refreshed.
+            var notifiedObjectIDs = changedObjectIDs
+            for objectID in changedObjectIDs {
+                guard let entityName = objectID.entity.name,
+                      entityName == "BolusStored" || entityName == "TempBasalStored",
+                      let child = viewContext.registeredObject(for: objectID)
+                else { continue }
+                let parent: PumpEventStored?
+                if let bolus = child as? BolusStored {
+                    parent = bolus.pumpEvent
+                } else if let tempBasal = child as? TempBasalStored {
+                    parent = tempBasal.pumpEvent
+                } else {
+                    parent = nil
+                }
+                if let parent {
+                    viewContext.refresh(parent, mergeChanges: true)
+                    notifiedObjectIDs.insert(parent.objectID)
+                }
+            }
+
             // Notify app-side observers (services) about which objects changed. This history-sourced
             // change feed replaces the hand-rolled changedObjectsOnManagedObjectContextDidSavePublisher.
-            if !changedObjectIDs.isEmpty {
-                self.entityChangeSubject.send(changedObjectIDs)
+            if !notifiedObjectIDs.isEmpty {
+                self.entityChangeSubject.send(notifiedObjectIDs)
             }
         }
     }

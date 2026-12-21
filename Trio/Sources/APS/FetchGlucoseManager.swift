@@ -13,6 +13,9 @@ protocol FetchGlucoseManager: SourceInfoProvider {
     func deleteGlucoseSource() async
     func removeCalibrations()
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose])
+    /// Pulls fresh readings from a non-BLE CGM source (e.g. Nightscout) when woken
+    /// by a pump BLE heartbeat, bounded by a timeout so pump reads are never stalled.
+    func fetchGlucoseForPumpHeartbeat() async
     /// Notes to Nightscout a sensor state without reliable glucose, once per
     /// state; see `CGMSensorStateLog`. Call on every reading.
     func reportCGMSensorObservation(_ observation: CGMSensorObservation)
@@ -34,6 +37,28 @@ protocol FetchGlucoseManager: SourceInfoProvider {
 extension FetchGlucoseManager {
     func updateGlucoseSource(cgmGlucoseSourceType: CGMType, cgmGlucosePluginId: String) {
         updateGlucoseSource(cgmGlucoseSourceType: cgmGlucoseSourceType, cgmGlucosePluginId: cgmGlucosePluginId, newManager: nil)
+    }
+}
+
+/// Async FIFO serializer replacing blocking DispatchSemaphore.wait() across await boundaries.
+private actor GlucosePipelineGate {
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        busy = true
+        defer {
+            if waiters.isEmpty {
+                busy = false
+            } else {
+                let next = waiters.removeFirst()
+                next.resume()
+            }
+        }
+        return try await operation()
     }
 }
 
@@ -69,8 +94,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
 
     private lazy var simulatorSource = GlucoseSimulatorSource()
 
-    /// Enforce mutual exclusion on calls to glucoseStoreAndHeartDecision
-    private let glucoseStoreAndHeartLock = DispatchSemaphore(value: 1)
+    /// Enforce mutual exclusion on calls to glucoseStoreAndHeartDecision without blocking threads.
+    private let glucosePipelineGate = GlucosePipelineGate()
+    private static let heartbeatGlucoseFetchTimeout: TimeInterval = 12
 
     var shouldSyncToRemoteService: Bool {
         guard let cgmManager = cgmManager else {
@@ -110,18 +136,18 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
             .sink { [weak self] glucose in
                 guard let self else { return }
                 debug(.nightscout, "FetchGlucoseManager callback sensor")
-                self.glucoseStoreAndHeartLock.wait()
-                let syncDate = self.glucoseStorage.syncDate()
                 Task {
-                    do {
-                        try await self.glucoseStoreAndHeartDecision(
-                            syncDate: syncDate,
-                            glucose: glucose
-                        )
-                    } catch {
-                        debug(.deviceManager, "Failed to store glucose: \(error)")
+                    await self.glucosePipelineGate.withLock {
+                        let syncDate = self.glucoseStorage.syncDate()
+                        do {
+                            try await self.glucoseStoreAndHeartDecision(
+                                syncDate: syncDate,
+                                glucose: glucose
+                            )
+                        } catch {
+                            debug(.deviceManager, "Failed to store glucose: \(error)")
+                        }
                     }
-                    self.glucoseStoreAndHeartLock.signal()
                 }
             }
             .store(in: &lifetime)
@@ -138,18 +164,83 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     /// Combine pipeline CGM managers can send backfill glucose readings, which come
     /// right after a new glucose reading, typically.
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose]) {
-        glucoseStoreAndHeartLock.wait()
-        let syncDate = glucoseStorage.syncDate()
         Task {
+            await glucosePipelineGate.withLock {
+                let syncDate = glucoseStorage.syncDate()
+                do {
+                    try await glucoseStoreAndHeartDecision(
+                        syncDate: syncDate,
+                        glucose: newGlucose
+                    )
+                } catch {
+                    debug(.deviceManager, "Failed to store glucose from CGM manager: \(error)")
+                }
+            }
+        }
+    }
+
+    func fetchGlucoseForPumpHeartbeat() async {
+        let cgmProvidesHeartbeat = cgmGlucoseSourceType == .plugin && (cgmManager?.providesBLEHeartbeat ?? false)
+        guard !cgmProvidesHeartbeat, let source = glucoseSource else { return }
+        var backgroundTaskID = startBackgroundTask(withName: "Pump Heartbeat Glucose Fetch")
+        defer { endBackgroundTaskSafely(&backgroundTaskID, taskName: "Pump Heartbeat Glucose Fetch") }
+
+        let readings = await Self.fetchWithTimeout(
+            from: source,
+            timeout: Self.heartbeatGlucoseFetchTimeout
+        )
+        guard let readings, readings.isNotEmpty else { return }
+        await glucosePipelineGate.withLock {
+            let syncDate = glucoseStorage.syncDate()
             do {
                 try await glucoseStoreAndHeartDecision(
                     syncDate: syncDate,
-                    glucose: newGlucose
+                    glucose: readings,
+                    triggerHeartbeat: false
                 )
             } catch {
-                debug(.deviceManager, "Failed to store glucose from CGM manager: \(error)")
+                debug(.deviceManager, "Failed to store heartbeat glucose: \(error)")
             }
-            glucoseStoreAndHeartLock.signal()
+        }
+    }
+
+    private static func fetchWithTimeout(
+        from source: GlucoseSource,
+        timeout: TimeInterval
+    ) async -> [BloodGlucose]? {
+        await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var finished = false
+            var cancellable: AnyCancellable?
+            let finish: ([BloodGlucose]?) -> Void = { value in
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                let sub = cancellable
+                cancellable = nil
+                lock.unlock()
+                sub?.cancel()
+                continuation.resume(returning: value)
+            }
+            let timer = DispatchWorkItem { finish(nil) }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
+            let sub = source.fetch(nil)
+                .prefix(1)
+                .sink { values in
+                    timer.cancel()
+                    finish(values)
+                }
+            lock.lock()
+            if finished {
+                lock.unlock()
+                sub.cancel()
+            } else {
+                cancellable = sub
+                lock.unlock()
+            }
         }
     }
 
@@ -288,7 +379,11 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         return Manager.init(rawState: rawState)
     }
 
-    private func glucoseStoreAndHeartDecision(syncDate: Date, glucose: [BloodGlucose]) async throws {
+    private func glucoseStoreAndHeartDecision(
+        syncDate: Date,
+        glucose: [BloodGlucose],
+        triggerHeartbeat: Bool = true
+    ) async throws {
         // calibration add if required only for sensor
         let newGlucose = overcalibrate(entries: glucose.filter { $0.sgv != nil })
 
@@ -344,7 +439,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
             expectedCGMReadingInterval: cgmManager?.expectedGlucoseSampleInterval
         )
 
-        deviceDataManager.heartbeat(date: Date())
+        if triggerHeartbeat {
+            deviceDataManager.heartbeat(date: Date())
+        }
 
         TelemetryClient.shared.checkAndSendIfOverdueInBackground()
 
@@ -417,13 +514,12 @@ extension BaseFetchGlucoseManager: SettingsObserver {
 
         processQueue.async { [weak self] in
             guard let self else { return }
-
-            self.glucoseStoreAndHeartLock.wait()
             Task {
-                let context = CoreDataStack.shared.newTaskContext()
-                context.name = "exponentialSmoothingGlucose"
-                await self.exponentialSmoothingGlucose(context: context)
-                self.glucoseStoreAndHeartLock.signal()
+                await self.glucosePipelineGate.withLock {
+                    let context = CoreDataStack.shared.newTaskContext()
+                    context.name = "exponentialSmoothingGlucose"
+                    await self.exponentialSmoothingGlucose(context: context)
+                }
             }
         }
     }

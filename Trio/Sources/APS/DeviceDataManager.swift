@@ -68,6 +68,7 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
     @SyncAccess private var pumpUpdateCancellable: AnyCancellable?
     private var pumpDataUpdateInProgress = false
     private var pumpUpdatePromise: Future<Bool, Never>.Promise?
+    private var pumpDataBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @SyncAccess var loopInProgress: Bool = false
 
     var pumpManager: PumpManagerUI? {
@@ -316,11 +317,14 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
 
         debug(.deviceManager, "Start updating the pump data")
         processQueue.safeSync {
+            endBackgroundTaskSafely(&pumpDataBackgroundTaskID, taskName: "Pump Data Update")
+            pumpDataBackgroundTaskID = startBackgroundTask(withName: "Pump Data Update")
             pumpManager.ensureCurrentPumpData { [weak self] _ in
                 guard let self else { return }
                 self.processQueue.async {
                     guard self.pumpManager === pumpManager else {
                         self.pumpDataUpdateInProgress = false
+                        endBackgroundTaskSafely(&self.pumpDataBackgroundTaskID, taskName: "Pump Data Update")
                         return
                     }
                     debug(.deviceManager, "Pump data updated.")
@@ -338,6 +342,7 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
             warning(.deviceManager, "Loop recommendation time out or got error. Trying to loop right now.")
         }
         self.recommendsLoop.send()
+        endBackgroundTaskSafely(&pumpDataBackgroundTaskID, taskName: "Pump Data Update")
     }
 
     public func pumpManagerTypeByIdentifier(_ identifier: String) -> PumpManagerUI.Type? {
@@ -445,7 +450,28 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
     func pumpManagerBLEHeartbeatDidFire(_ manager: PumpManager) {
         processQueue.safeSync {
             guard manager is WalnutPumpManager, pumpManager === manager else { return }
-            heartbeat(date: Date())
+            guard !cgmProvidesBLEHeartbeat,
+                  let fetchGlucose = resolver?.resolve(FetchGlucoseManager.self)
+            else {
+                heartbeat(date: Date())
+                return
+            }
+            var heartbeatBGTask = startBackgroundTask(withName: "Pump BLE Heartbeat")
+            Task { [weak self] in
+                await fetchGlucose.fetchGlucoseForPumpHeartbeat()
+                guard let self else {
+                    endBackgroundTaskSafely(&heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                    return
+                }
+                self.processQueue.async {
+                    guard self.pumpManager === manager else {
+                        endBackgroundTaskSafely(&heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                        return
+                    }
+                    self.heartbeat(date: Date())
+                    endBackgroundTaskSafely(&heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                }
+            }
         }
     }
 

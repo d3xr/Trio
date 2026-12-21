@@ -89,7 +89,15 @@ extension History {
                     }
                 })
                     .background(appState.trioBackgroundColor(for: colorScheme))
-                    .onAppear(perform: configureView)
+                    .onAppear {
+                        configureView()
+                        refreshFetchWindows()
+                    }
+                    .onReceive(
+                        Foundation.NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+                    ) { _ in
+                        refreshFetchWindows()
+                    }
                     .onDisappear {
                         state.carbEntryDeleted = false
                         state.insulinEntryDeleted = false
@@ -127,6 +135,14 @@ extension History {
                         }
                     }
             )
+        }
+
+        private func refreshFetchWindows() {
+            glucoseStored.nsPredicate = NSPredicate.predicateForOneDayAgo
+            pumpEventStored.nsPredicate = NSPredicate.pumpHistoryLast24h
+            carbEntryStored.nsPredicate = NSPredicate.carbsHistory
+            overrideRunStored.nsPredicate = NSPredicate.overridesRunStoredFromOneDayAgo
+            tempTargetRunStored.nsPredicate = NSPredicate.tempTargetRunStoredFromOneDayAgo
         }
 
         @ViewBuilder func addButton(_ action: @escaping () -> Void) -> some View {
