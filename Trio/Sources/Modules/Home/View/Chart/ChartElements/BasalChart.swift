@@ -17,12 +17,16 @@ struct BasalProfile: Hashable {
 
 extension MainChartCanvas {
     var basalChart: some View {
-        VStack {
+        // Use the full series for the scale, even when the peak is outside the visible window.
+        let bars = preparedTempBasals
+        let profiles = basalProfiles
+        let top = basalDomainMax(bars, profiles)
+        return VStack {
             Chart {
                 drawCurrentTimeMarker()
-                drawTempBasals()
-                drawBasalProfile()
-                drawSuspensions()
+                drawTempBasals(bars, top: top)
+                drawBasalProfile(profiles, top: top)
+                drawSuspensions(profiles, top: top)
             }.onChange(of: state.tempBasals) {
                 calculateBasals()
                 calculateTempBasals()
@@ -34,7 +38,7 @@ extension MainChartCanvas {
             .chartXScale(domain: windowStart ... windowEnd)
             .chartXAxis { mainChartXAxis } // grid lines only; hour labels render once, on the bottom pane
             .chartYAxis(.hidden)
-            .chartYScale(domain: 0 ... basalDomainMax)
+            .chartYScale(domain: 0 ... top)
         }
     }
 
@@ -42,30 +46,27 @@ extension MainChartCanvas {
     /// (drawn at `basalDomainMax - rate`), so the tallest rate spans the full strip height —
     /// matching the old rendering, which achieved the same look by rotating and mirroring
     /// the plot content.
-    var basalDomainMax: Double {
-        let tempMax = preparedTempBasals.map(\.rate).max() ?? 0
-        let profileMax = basalProfiles.map(\.amount).max() ?? 0
-        return max(tempMax, profileMax, 0.1)
-    }
+    private typealias BasalBar = (start: Date, end: Date, rate: Double, isScheduled: Bool)
 
-    /// Converts a basal rate to its top-anchored y value.
-    private func invertedY(_ rate: Double) -> Double {
-        basalDomainMax - rate
+    private func basalDomainMax(_ bars: [BasalBar], _ profiles: [BasalProfile]) -> Double {
+        let tempMax = bars.map(\.rate).max() ?? 0
+        let profileMax = profiles.map(\.amount).max() ?? 0
+        return max(tempMax, profileMax, 0.1)
     }
 }
 
 // MARK: - Draw functions
 
 extension MainChartCanvas {
-    func drawTempBasals() -> some ChartContent {
+    private func drawTempBasals(_ bars: [BasalBar], top: Double) -> some ChartContent {
         // only bars overlapping the render window; the rest clip invisibly but still cost layout
-        let visible = preparedTempBasals.filter { $0.end >= windowStart && $0.start <= windowEnd }
+        let visible = bars.filter { $0.end >= windowStart && $0.start <= windowEnd }
         return ForEach(visible, id: \.start) { basal in
             RectangleMark(
                 xStart: .value("start", basal.start),
                 xEnd: .value("end", basal.end),
-                yStart: .value("rate-start", basalDomainMax),
-                yEnd: .value("rate-end", invertedY(basal.rate))
+                yStart: .value("rate-start", top),
+                yEnd: .value("rate-end", top - basal.rate)
             ).foregroundStyle(
                 .linearGradient(
                     colors: [
@@ -78,35 +79,35 @@ extension MainChartCanvas {
             ).alignsMarkStylesWithPlotArea()
                 .opacity(basal.isScheduled ? 0.5 : 1)
 
-            LineMark(x: .value("Start Date", basal.start), y: .value("Amount", invertedY(basal.rate)))
+            LineMark(x: .value("Start Date", basal.start), y: .value("Amount", top - basal.rate))
                 .lineStyle(.init(lineWidth: 1)).foregroundStyle(Color.insulin)
                 .opacity(basal.isScheduled ? 0.5 : 1)
 
-            LineMark(x: .value("End Date", basal.end), y: .value("Amount", invertedY(basal.rate)))
+            LineMark(x: .value("End Date", basal.end), y: .value("Amount", top - basal.rate))
                 .lineStyle(.init(lineWidth: 1)).foregroundStyle(Color.insulin)
                 .opacity(basal.isScheduled ? 0.5 : 1)
         }
     }
 
-    func drawBasalProfile() -> some ChartContent {
+    private func drawBasalProfile(_ profiles: [BasalProfile], top: Double) -> some ChartContent {
         /// dashed profile line
-        let visible = basalProfiles.filter { ($0.endDate ?? state.endMarker) >= windowStart && $0.startDate <= windowEnd }
+        let visible = profiles.filter { ($0.endDate ?? state.endMarker) >= windowStart && $0.startDate <= windowEnd }
         return ForEach(visible, id: \.self) { profile in
             LineMark(
                 x: .value("Start Date", profile.startDate),
-                y: .value("Amount", invertedY(profile.amount)),
+                y: .value("Amount", top - profile.amount),
                 series: .value("profile", "profile")
             ).lineStyle(.init(lineWidth: 2, dash: [2, 4])).foregroundStyle(Color.insulin)
             LineMark(
                 x: .value("End Date", profile.endDate ?? state.endMarker),
-                y: .value("Amount", invertedY(profile.amount)),
+                y: .value("Amount", top - profile.amount),
                 series: .value("profile", "profile")
             ).lineStyle(.init(lineWidth: 2.5, dash: [2, 4])).foregroundStyle(Color.insulin)
         }
     }
 
     /// Suspend→resume intervals resolved once, so the mark loop does no per-mark lookups.
-    private func suspensionIntervals() -> [(start: Date, end: Date, height: Double)] {
+    private func suspensionIntervals(_ profiles: [BasalProfile], top: Double) -> [(start: Date, end: Date, height: Double)] {
         let suspensions = state.suspendAndResumeEvents
         let now = Date()
         var intervals = [(start: Date, end: Date, height: Double)]()
@@ -121,24 +122,24 @@ extension MainChartCanvas {
                 })?.timestamp ?? now,
                 now
             )
-            let basalProfileDuringSuspension = basalProfiles.first(where: { $0.startDate <= suspensionStart })
+            let basalProfileDuringSuspension = profiles.first(where: { $0.startDate <= suspensionStart })
             // Clamp to the explicit y-domain: the fallback height of 1 U/hr can exceed
             // `basalDomainMax` when no profile data is available, and unlike the old
             // auto-scaled (flipped) plot, an explicit domain would clip the mark.
-            let height = min(basalProfileDuringSuspension?.amount ?? 1, basalDomainMax)
+            let height = min(basalProfileDuringSuspension?.amount ?? 1, top)
             intervals.append((suspensionStart, suspensionEnd, height))
         }
         return intervals
     }
 
-    func drawSuspensions() -> some ChartContent {
-        let visible = suspensionIntervals().filter { $0.end >= windowStart && $0.start <= windowEnd }
+    private func drawSuspensions(_ profiles: [BasalProfile], top: Double) -> some ChartContent {
+        let visible = suspensionIntervals(profiles, top: top).filter { $0.end >= windowStart && $0.start <= windowEnd }
         return ForEach(visible, id: \.start) { interval in
             RectangleMark(
                 xStart: .value("start", interval.start),
                 xEnd: .value("end", interval.end),
-                yStart: .value("suspend-start", basalDomainMax),
-                yEnd: .value("suspend-end", invertedY(interval.height))
+                yStart: .value("suspend-start", top),
+                yEnd: .value("suspend-end", top - interval.height)
             )
             .foregroundStyle(Color.loopGray.opacity(colorScheme == .dark ? 0.3 : 0.8))
         }
@@ -220,10 +221,10 @@ extension MainChartCanvas {
             .sorted { $0.start < $1.start }
     }
 
-    func findRegularBasalPoints(
+    @MainActor func findRegularBasalPoints(
         timeBegin: TimeInterval,
         timeEnd: TimeInterval
-    ) async -> [BasalProfile] {
+    ) -> [BasalProfile] {
         guard timeBegin < timeEnd else { return [] }
 
         let beginDate = Date(timeIntervalSince1970: timeBegin)
@@ -266,65 +267,58 @@ extension MainChartCanvas {
         return basalPoints
     }
 
-    func calculateBasals() {
-        Task {
-            let dayAgoTime = Date().addingTimeInterval(-1.days.timeInterval).timeIntervalSince1970
+    @MainActor func calculateBasals() {
+        let dayAgoTime = Date().addingTimeInterval(-1.days.timeInterval).timeIntervalSince1970
+        var regularPoints = findRegularBasalPoints(
+            timeBegin: dayAgoTime,
+            timeEnd: state.endMarker.timeIntervalSince1970
+        )
+        regularPoints.sort { $0.startDate < $1.startDate }
 
-            async let getRegularBasalPoints = findRegularBasalPoints(
-                timeBegin: dayAgoTime,
-                timeEnd: state.endMarker.timeIntervalSince1970
+        var basals: [BasalProfile] = []
+
+        // No basal data? Then there's nothing to draw
+        if regularPoints.isEmpty {
+            // basals stays empty; do nothing
+        }
+        // Exactly one data point?
+        else if regularPoints.count == 1 {
+            let single = regularPoints[0]
+            // Make one BasalProfile that stretches entire marker area
+            basals.append(
+                BasalProfile(
+                    amount: single.amount,
+                    isOverwritten: single.isOverwritten,
+                    startDate: state.startMarker,
+                    endDate: state.endMarker
+                )
             )
-
-            var regularPoints = await getRegularBasalPoints
-            regularPoints.sort { $0.startDate < $1.startDate }
-
-            var basals: [BasalProfile] = []
-
-            // No basal data? Then there's nothing to draw
-            if regularPoints.isEmpty {
-                // basals stays empty; do nothing
-            }
-            // Exactly one data point?
-            else if regularPoints.count == 1 {
-                let single = regularPoints[0]
-                // Make one BasalProfile that stretches entire marker area
+        }
+        // Multiple data points: chain them so each point ends where the next begins
+        else {
+            for i in 0 ..< (regularPoints.count - 1) {
                 basals.append(
                     BasalProfile(
-                        amount: single.amount,
-                        isOverwritten: single.isOverwritten,
-                        startDate: state.startMarker,
+                        amount: regularPoints[i].amount,
+                        isOverwritten: regularPoints[i].isOverwritten,
+                        startDate: regularPoints[i].startDate,
+                        endDate: regularPoints[i + 1].startDate
+                    )
+                )
+            }
+            // The last item goes from its start to endMarker
+            if let lastItem = regularPoints.last {
+                basals.append(
+                    BasalProfile(
+                        amount: lastItem.amount,
+                        isOverwritten: lastItem.isOverwritten,
+                        startDate: lastItem.startDate,
                         endDate: state.endMarker
                     )
                 )
             }
-            // Multiple data points: chain them so each point ends where the next begins
-            else {
-                for i in 0 ..< (regularPoints.count - 1) {
-                    basals.append(
-                        BasalProfile(
-                            amount: regularPoints[i].amount,
-                            isOverwritten: regularPoints[i].isOverwritten,
-                            startDate: regularPoints[i].startDate,
-                            endDate: regularPoints[i + 1].startDate
-                        )
-                    )
-                }
-                // The last item goes from its start to endMarker
-                if let lastItem = regularPoints.last {
-                    basals.append(
-                        BasalProfile(
-                            amount: lastItem.amount,
-                            isOverwritten: lastItem.isOverwritten,
-                            startDate: lastItem.startDate,
-                            endDate: state.endMarker
-                        )
-                    )
-                }
-            }
-
-            await MainActor.run {
-                basalProfiles = basals
-            }
         }
+
+        basalProfiles = basals
     }
 }

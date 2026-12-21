@@ -544,61 +544,76 @@ extension Home {
             broadcaster.register(PumpReservoirObserver.self, observer: self)
             broadcaster.register(PumpDeactivatedObserver.self, observer: self)
 
+            let refreshTimerDrivenState: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                self.timerDate = Date()
+                // pump status is not observable; a status-only change writes no event
+                if self.manualTempBasal != self.apsManager.isManualTempBasal {
+                    self.manualTempBasal = self.apsManager.isManualTempBasal
+                }
+                // The publisher only re-emits on state changes; re-pull
+                // so the arc + countdowns + status text advance during
+                // warmup / stabilizing / expiry. Simulator has no
+                // CGMManager, so fall back to reading its synthetic
+                // lifecycle / highlight so the bobble sees the same
+                // data shape a real CGM would deliver. Other non-manager
+                // sources publish their own state through `GlucoseSource`.
+                let manager = self.fetchGlucoseManager.cgmManager
+                let source = self.fetchGlucoseManager.glucoseSource
+                let progress: DeviceLifecycleProgress?
+                let displayState: CgmDisplayState?
+                if let manager {
+                    progress = manager.cgmLifecycleProgress
+                    displayState = manager.cgmStatusHighlight.map {
+                        CgmDisplayState(
+                            localizedMessage: $0.localizedMessage,
+                            imageName: $0.imageName,
+                            status: CgmDisplayStatus.from($0.state)
+                        )
+                    }
+                } else if let sim = source as? GlucoseSimulatorSource {
+                    progress = sim.cgmLifecycleProgress
+                    displayState = sim.cgmStatusHighlight.map {
+                        CgmDisplayState(
+                            localizedMessage: $0.localizedMessage,
+                            imageName: $0.imageName,
+                            status: CgmDisplayStatus.from($0.state)
+                        )
+                    }
+                } else {
+                    progress = source?.cgmProgressHighlight.value
+                    displayState = source?.cgmDisplayState.value
+                }
+                self.cgmProgressHighlight = progress
+                self.cgmDisplayState = displayState
+                self.cgmSensorExpiresAt = Self.resolveSensorExpiresAt(
+                    manager: manager,
+                    glucoseSource: source
+                )
+                self.cgmWarmupEndsAt = Self.resolveWarmupEndsAt(manager: manager)
+            }
+
             timer.eventHandler = {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.timerDate = Date()
-                    // pump status is not observable; a status-only change writes no event
-                    if self.manualTempBasal != self.apsManager.isManualTempBasal {
-                        self.manualTempBasal = self.apsManager.isManualTempBasal
-                    }
-                    // The publisher only re-emits on state changes; re-pull
-                    // so the arc + countdowns + status text advance during
-                    // warmup / stabilizing / expiry. Simulator has no
-                    // CGMManager, so fall back to reading its synthetic
-                    // lifecycle / highlight so the bobble sees the same
-                    // data shape a real CGM would deliver. Other non-manager
-                    // sources publish their own state through `GlucoseSource`.
-                    let manager = self.fetchGlucoseManager.cgmManager
-                    let source = self.fetchGlucoseManager.glucoseSource
-                    let progress: DeviceLifecycleProgress?
-                    let displayState: CgmDisplayState?
-                    if let manager {
-                        progress = manager.cgmLifecycleProgress
-                        displayState = manager.cgmStatusHighlight.map {
-                            CgmDisplayState(
-                                localizedMessage: $0.localizedMessage,
-                                imageName: $0.imageName,
-                                status: CgmDisplayStatus.from($0.state)
-                            )
-                        }
-                    } else if let sim = source as? GlucoseSimulatorSource {
-                        progress = sim.cgmLifecycleProgress
-                        displayState = sim.cgmStatusHighlight.map {
-                            CgmDisplayState(
-                                localizedMessage: $0.localizedMessage,
-                                imageName: $0.imageName,
-                                status: CgmDisplayStatus.from($0.state)
-                            )
-                        }
-                    } else {
-                        progress = source?.cgmProgressHighlight.value
-                        displayState = source?.cgmDisplayState.value
-                    }
-                    self.cgmProgressHighlight = progress
-                    self.cgmDisplayState = displayState
-                    self.cgmSensorExpiresAt = Self.resolveSensorExpiresAt(
-                        manager: manager,
-                        glucoseSource: source
-                    )
-                    self.cgmWarmupEndsAt = Self.resolveWarmupEndsAt(manager: manager)
+                DispatchQueue.main.async {
+                    guard UIApplication.shared.applicationState != .background else { return }
+                    refreshTimerDrivenState()
                 }
             }
-            timer.resume()
+            if UIApplication.shared.applicationState != .background {
+                timer.resume()
+            }
+
+            Foundation.NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+                .sink { [weak self] _ in
+                    self?.timer.suspend()
+                }
+                .store(in: &lifetime)
 
             Foundation.NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
                 .sink { [weak self] _ in
+                    self?.timer.resume()
                     Task { @MainActor in
+                        refreshTimerDrivenState()
                         self?.reanchorFetchWindows()
                     }
                 }

@@ -132,7 +132,9 @@ struct LoopStatusView: View {
         ])
         .presentationDragIndicator(.visible)
         .onPreferenceChange(ContentSizeKey.self) { newSize in
-            sheetContentHeight = newSize.height
+            if abs(newSize.height - sheetContentHeight) > 0.5 {
+                sheetContentHeight = newSize.height
+            }
         }
         .background(appState.trioBackgroundColor(for: colorScheme))
         .scrollContentBackground(.hidden)

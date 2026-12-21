@@ -101,19 +101,25 @@ final class LiveActivityData: ObservableObject {
         loadInitialData()
     }
 
+    private var isLiveActivityEnabled: Bool {
+        settings.useLiveActivity && systemEnabled
+    }
+
     /// Sets up application notifications that trigger live activity updates when the app state changes.
     private func setupNotifications() {
         let notificationCenter = Foundation.NotificationCenter.default
         notificationCenter
             .addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+                guard let self, self.isLiveActivityEnabled else { return }
                 Task { @MainActor in
-                    await self?.pushCurrentContent()
+                    await self.pushCurrentContent()
                 }
             }
         notificationCenter
             .addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+                guard let self, self.isLiveActivityEnabled else { return }
                 Task { @MainActor in
-                    await self?.pushCurrentContent()
+                    await self.pushCurrentContent()
                 }
             }
         notificationCenter.addObserver(
@@ -130,6 +136,13 @@ final class LiveActivityData: ObservableObject {
     /// - Parameter _: The updated `TrioSettings`.
     func settingsDidChange(_: TrioSettings) {
         Task { @MainActor in
+            if self.isLiveActivityEnabled {
+                await self.loadGlucose()
+                await self.loadOverrides()
+                await self.loadTempTarget()
+                await self.loadDetermination()
+                self.loadWidgetItems()
+            }
             await self.pushCurrentContent()
         }
     }
@@ -137,27 +150,32 @@ final class LiveActivityData: ObservableObject {
     /// Registers handlers for Core Data changes related to overrides, glucose readings, and determinations.
     private func registerHandler() {
         coreDataPublisher?.filteredByEntityName("OverrideStored").sink { [weak self] _ in
-            Task { await self?.loadOverrides() }
+            guard let self, self.isLiveActivityEnabled else { return }
+            Task { await self.loadOverrides() }
         }.store(in: &subscriptions)
 
         coreDataPublisher?.filteredByEntityName("TempTargetStored").sink { [weak self] _ in
-            Task { await self?.loadTempTarget() }
+            guard let self, self.isLiveActivityEnabled else { return }
+            Task { await self.loadTempTarget() }
         }.store(in: &subscriptions)
 
         coreDataPublisher?.filteredByEntityName("GlucoseStored").sink { [weak self] _ in
-            Task { await self?.loadGlucose() }
+            guard let self, self.isLiveActivityEnabled else { return }
+            Task { await self.loadGlucose() }
         }.store(in: &subscriptions)
 
         coreDataPublisher?.filteredByEntityName("OrefDetermination")
             .debounce(for: .seconds(2), scheduler: DispatchQueue.global(qos: .utility))
             .sink { [weak self] _ in
-                Task { await self?.loadDetermination() }
+                guard let self, self.isLiveActivityEnabled else { return }
+                Task { await self.loadDetermination() }
             }.store(in: &subscriptions)
 
         iobService.iobPublisher
             .debounce(for: .seconds(2), scheduler: DispatchQueue.global(qos: .utility))
             .sink { [weak self] _ in
-                self?.data.iob = self?.iobService.currentIOB
+                guard let self, self.isLiveActivityEnabled else { return }
+                self.data.iob = self.iobService.currentIOB
             }.store(in: &subscriptions)
     }
 
@@ -242,7 +260,9 @@ final class LiveActivityData: ObservableObject {
     /// - Parameter state: The new content state to push to the live activity.
     @MainActor private func pushUpdate(_ state: LiveActivityAttributes.ContentState) async {
         if !settings.useLiveActivity || !systemEnabled {
-            await endActivity()
+            if currentActivity != nil || !Activity<LiveActivityAttributes>.activities.isEmpty {
+                await endActivity()
+            }
             return
         }
 

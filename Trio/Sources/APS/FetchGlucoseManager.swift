@@ -107,28 +107,22 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
                     return Empty(completeImmediately: false).eraseToAnyPublisher()
                 }
             }
-            .sink { glucose in
+            .sink { [weak self] glucose in
+                guard let self else { return }
                 debug(.nightscout, "FetchGlucoseManager callback sensor")
-                Publishers.CombineLatest(
-                    Just(glucose),
-                    Just(self.glucoseStorage.syncDate())
-                )
-                .eraseToAnyPublisher()
-                .sink { newGlucose, syncDate in
-                    self.glucoseStoreAndHeartLock.wait()
-                    Task {
-                        do {
-                            try await self.glucoseStoreAndHeartDecision(
-                                syncDate: syncDate,
-                                glucose: newGlucose
-                            )
-                        } catch {
-                            debug(.deviceManager, "Failed to store glucose: \(error)")
-                        }
-                        self.glucoseStoreAndHeartLock.signal()
+                self.glucoseStoreAndHeartLock.wait()
+                let syncDate = self.glucoseStorage.syncDate()
+                Task {
+                    do {
+                        try await self.glucoseStoreAndHeartDecision(
+                            syncDate: syncDate,
+                            glucose: glucose
+                        )
+                    } catch {
+                        debug(.deviceManager, "Failed to store glucose: \(error)")
                     }
+                    self.glucoseStoreAndHeartLock.signal()
                 }
-                .store(in: &self.lifetime)
             }
             .store(in: &lifetime)
         timer.fire()

@@ -190,19 +190,20 @@ extension Home {
                 dashboardContent(geo)
                     .padding(.top, isForcingLoop ? HomeLayout.refreshIndicatorHeight : 0)
                     .animation(.easeInOut(duration: 0.25), value: isForcingLoop)
-                    .background(
-                        GeometryReader { g in
-                            Color.clear.preference(
-                                key: HomePullOffsetKey.self,
-                                value: g.frame(in: .named("homeScroll")).minY
-                            )
+                    .background {
+                        if #unavailable(iOS 18.0) {
+                            GeometryReader { g in
+                                Color.clear.preference(
+                                    key: HomePullOffsetKey.self,
+                                    value: g.frame(in: .named("homeScroll")).minY
+                                )
+                            }
                         }
-                    )
+                    }
             }
             .coordinateSpace(name: "homeScroll")
             .scrollBounceBehavior(.always, axes: [.vertical])
             .modifier(HomePullOffsetReader(onChange: handlePullChange))
-            .onPreferenceChange(HomePullOffsetKey.self) { handlePullChange($0) }
             .overlay(alignment: .top) { pullToRefreshIndicator }
             // safe-area anchor: the tab bar can never cover the bottom controls
             .safeAreaInset(edge: .bottom, spacing: 0) {
