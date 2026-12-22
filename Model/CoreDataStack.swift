@@ -187,23 +187,38 @@ class CoreDataStack: ObservableObject {
             // Updating only BolusStored/TempBasalStored fields does not dirty the parent
             // PumpEventStored row in SQLite, so NSFetchedResultsController/FetchRequest
             // watching PumpEventStored can stay stale until the parent is refreshed.
+            // Work strictly on objects already registered in viewContext to avoid
+            // synchronous SQLite faulting on the main thread for unloaded events.
             var notifiedObjectIDs = changedObjectIDs
+            var unmatchedBolusIDs = Set<NSManagedObjectID>()
+            var unmatchedTempBasalIDs = Set<NSManagedObjectID>()
             for objectID in changedObjectIDs {
                 guard let entityName = objectID.entity.name,
-                      entityName == "BolusStored" || entityName == "TempBasalStored",
-                      let child = viewContext.registeredObject(for: objectID) ?? (try? viewContext.existingObject(with: objectID))
+                      entityName == "BolusStored" || entityName == "TempBasalStored"
                 else { continue }
-                let parent: PumpEventStored?
-                if let bolus = child as? BolusStored {
-                    parent = bolus.pumpEvent
-                } else if let tempBasal = child as? TempBasalStored {
-                    parent = tempBasal.pumpEvent
+                if let child = viewContext.registeredObject(for: objectID) {
+                    for parentID in child.objectIDs(forRelationshipNamed: "pumpEvent") {
+                        if let parent = viewContext.registeredObject(for: parentID) {
+                            viewContext.refresh(parent, mergeChanges: true)
+                            notifiedObjectIDs.insert(parentID)
+                        }
+                    }
+                } else if entityName == "BolusStored" {
+                    unmatchedBolusIDs.insert(objectID)
                 } else {
-                    parent = nil
+                    unmatchedTempBasalIDs.insert(objectID)
                 }
-                if let parent, viewContext.registeredObject(for: parent.objectID) != nil {
-                    viewContext.refresh(parent, mergeChanges: true)
-                    notifiedObjectIDs.insert(parent.objectID)
+            }
+            if !unmatchedBolusIDs.isEmpty || !unmatchedTempBasalIDs.isEmpty {
+                for case let parent as PumpEventStored in viewContext.registeredObjects where !parent.isFault {
+                    let matchesBolus = !unmatchedBolusIDs.isEmpty &&
+                        parent.objectIDs(forRelationshipNamed: "bolus").contains(where: unmatchedBolusIDs.contains)
+                    let matchesTempBasal = !unmatchedTempBasalIDs.isEmpty &&
+                        parent.objectIDs(forRelationshipNamed: "tempBasal").contains(where: unmatchedTempBasalIDs.contains)
+                    if matchesBolus || matchesTempBasal {
+                        viewContext.refresh(parent, mergeChanges: true)
+                        notifiedObjectIDs.insert(parent.objectID)
+                    }
                 }
             }
 

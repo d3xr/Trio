@@ -100,6 +100,8 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     private var sourceGeneration: UInt64 = 0
     private static let heartbeatGlucoseFetchTimeout: TimeInterval = 12
 
+    var currentSourceGenerationForTesting: UInt64 { currentSourceGeneration() }
+
     private func currentSourceGeneration() -> UInt64 {
         sourceGenerationLock.lock()
         defer { sourceGenerationLock.unlock() }
@@ -357,7 +359,8 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
             removeCalibrations()
             cgmManager = nil
             glucoseSource = nil
-        } else if newManager != nil {
+        } else if let manager = newManager,
+                  (manager as AnyObject) !== cgmManager.map({ $0 as AnyObject }) {
             bumpSourceGeneration()
         }
 
