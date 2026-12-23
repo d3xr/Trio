@@ -86,7 +86,7 @@ struct IobHistory {
         )
 
         // match temp basal entries to their duration entry
-        let unifiedTempBasals = try zip(tempBasals, durations).map { tempBasal, duration in
+        let pairedTempBasals = try zip(tempBasals, durations).map { tempBasal, duration in
             guard tempBasal.timestamp == duration.timestamp else {
                 throw IobError.tempBasalDurationMismatch
             }
@@ -96,7 +96,19 @@ struct IobHistory {
             }
 
             return tempBasal.copyWith(duration: Decimal(duration))
-        } + [zeroTempBasal]
+        }
+        // A positive-rate entry trimmed to zero duration inside an already active or measured
+        // interval is a superseded projection, never a zero-rate Cancel Temp Basal marker.
+        let activeTempBasals = pairedTempBasals.reduce(into: [ComputedPumpHistoryEvent]()) { kept, entry in
+            if (entry.duration ?? 0) == 0, (entry.rate ?? 0) > 0, let prev = kept.last {
+                let prevEnd = prev.timestamp + (prev.duration?.minutesToSeconds ?? 0)
+                if prev.timestamp <= entry.timestamp, prevEnd > entry.timestamp {
+                    return
+                }
+            }
+            kept.append(entry)
+        }
+        let unifiedTempBasals = activeTempBasals + [zeroTempBasal]
 
         // if any of our temp basals overlap, truncate
         let alignedTempBasals = zip(unifiedTempBasals, unifiedTempBasals.dropFirst()).map { curr, next in

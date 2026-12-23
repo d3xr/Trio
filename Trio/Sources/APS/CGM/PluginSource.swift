@@ -12,6 +12,7 @@ import LoopKitUI
 final class PluginSource: GlucoseSource {
     private let processQueue = DispatchQueue(label: "CGMPluginSource.processQueue")
     private let glucoseStorage: GlucoseStorage!
+    private let sourceGeneration: UInt64
     var glucoseManager: FetchGlucoseManager?
 
     let cgmDisplayState = CurrentValueSubject<CgmDisplayState?, Never>(nil)
@@ -26,12 +27,26 @@ final class PluginSource: GlucoseSource {
     init(glucoseStorage: GlucoseStorage, glucoseManager: FetchGlucoseManager) {
         self.glucoseStorage = glucoseStorage
         self.glucoseManager = glucoseManager
+        sourceGeneration = glucoseManager.activeSourceGeneration
 
         cgmManager = glucoseManager.cgmManager
         cgmManager?.delegateQueue = processQueue
         cgmManager?.cgmManagerDelegate = self
         // didSet doesn't fire from the defining class's own init.
         publishCGMStatus()
+    }
+
+    private func isCurrentActiveSource(for manager: CGMManager? = nil, in fetchManager: FetchGlucoseManager) -> Bool {
+        guard (self as AnyObject) === (fetchManager.glucoseSource as AnyObject),
+              fetchManager.activeSourceGeneration == sourceGeneration
+        else {
+            return false
+        }
+        if let manager {
+            return (manager as AnyObject) === (cgmManager as AnyObject) &&
+                (manager as AnyObject) === (fetchManager.cgmManager as AnyObject)
+        }
+        return true
     }
 
     /// Republishes the manager's lifecycle/highlight to the subjects.
@@ -108,11 +123,13 @@ extension PluginSource: CGMManagerDelegate {
     /// dev-libre3 / LibreLoop builds that meant CGM-issued alerts (sensor
     /// failure, signal loss, expiry, etc.) silently dropped.
     func issueAlert(_ alert: LoopKit.Alert) {
-        glucoseManager?.trioAlertManager?.issueAlert(alert)
+        guard let fetchManager = glucoseManager, isCurrentActiveSource(in: fetchManager) else { return }
+        fetchManager.trioAlertManager?.issueAlert(alert)
     }
 
     func retractAlert(identifier: LoopKit.Alert.Identifier) {
-        glucoseManager?.trioAlertManager?.retractAlert(identifier: identifier)
+        guard let fetchManager = glucoseManager, isCurrentActiveSource(in: fetchManager) else { return }
+        fetchManager.trioAlertManager?.retractAlert(identifier: identifier)
     }
 
     /// LoopKit asks this on reconnect to avoid re-issuing an alert that's
@@ -141,38 +158,44 @@ extension PluginSource: CGMManagerDelegate {
     /// longer relevant. Mirror the action on our pipeline so the in-app
     /// banner, scheduled UN, and history all clear.
     func recordRetractedAlert(_ alert: LoopKit.Alert, at _: Date) {
-        glucoseManager?.trioAlertManager?.retractAlert(identifier: alert.identifier)
+        guard let fetchManager = glucoseManager, isCurrentActiveSource(in: fetchManager) else { return }
+        fetchManager.trioAlertManager?.retractAlert(identifier: alert.identifier)
     }
 
     func cgmManagerWantsDeletion(_ manager: CGMManager) {
+        let expectedGeneration = sourceGeneration
         processQueue.async { [weak self] in
             guard let self = self else { return }
 
             dispatchPrecondition(condition: .onQueue(self.processQueue))
-            guard (manager as AnyObject) === (self.cgmManager as AnyObject) else { return }
+            guard let fetchManager = self.glucoseManager,
+                  self.isCurrentActiveSource(for: manager, in: fetchManager) else { return }
 
             debug(.deviceManager, " CGM Manager with identifier \(manager.pluginIdentifier) wants deletion")
             Task {
-                await self.glucoseManager?.deleteGlucoseSource()
+                await fetchManager.deleteGlucoseSource(expectedGeneration: expectedGeneration)
             }
         }
     }
 
     func cgmManager(_ manager: CGMManager, hasNew readingResult: CGMReadingResult) {
+        let expectedGeneration = sourceGeneration
         processQueue.async { [weak self] in
             guard let self = self else { return }
 
             dispatchPrecondition(condition: .onQueue(self.processQueue))
-            guard (manager as AnyObject) === (self.cgmManager as AnyObject) else { return }
+            guard let fetchManager = self.glucoseManager,
+                  self.isCurrentActiveSource(for: manager, in: fetchManager) else { return }
 
             switch self.readCGMResult(readingResult: readingResult) {
             case let .success(glucose):
-                self.glucoseManager?.newGlucoseFromCgmManager(newGlucose: glucose)
+                fetchManager.newGlucoseFromCgmManager(newGlucose: glucose, expectedGeneration: expectedGeneration)
             case .failure:
                 debug(.deviceManager, "CGM PLUGIN - unable to read CGM result")
             }
 
-            self.glucoseManager?.reportCGMSensorObservation(self.currentSensorObservation())
+            guard self.isCurrentActiveSource(for: manager, in: fetchManager) else { return }
+            fetchManager.reportCGMSensorObservation(self.currentSensorObservation())
 
             self.publishCGMStatus()
 
@@ -180,11 +203,13 @@ extension PluginSource: CGMManagerDelegate {
         }
     }
 
-    func cgmManager(_: LoopKit.CGMManager, hasNew events: [LoopKit.PersistedCgmEvent]) {
+    func cgmManager(_ manager: LoopKit.CGMManager, hasNew events: [LoopKit.PersistedCgmEvent]) {
         processQueue.async { [weak self] in
             guard let self = self else { return }
 
             dispatchPrecondition(condition: .onQueue(self.processQueue))
+            guard let fetchManager = self.glucoseManager,
+                  self.isCurrentActiveSource(for: manager, in: fetchManager) else { return }
 
             // TODO: Events in APS ?
             // currently only display in log the date of the event
@@ -192,8 +217,8 @@ extension PluginSource: CGMManagerDelegate {
                 debug(.deviceManager, "events from CGM at \(event.date)")
 
                 if event.type == .sensorStart {
-                    self.glucoseManager?.removeCalibrations()
-                    self.glucoseManager?.startCGMSensorSession(startedAt: event.date)
+                    fetchManager.removeCalibrations()
+                    fetchManager.startCGMSensorSession(startedAt: event.date)
                 }
             }
         }
@@ -206,6 +231,7 @@ extension PluginSource: CGMManagerDelegate {
     }
 
     func cgmManagerDidUpdateState(_ cgmManager: CGMManager) {
+        let expectedGeneration = sourceGeneration
         processQueue.async { [weak self] in
             guard let self = self else { return }
 
@@ -218,13 +244,15 @@ extension PluginSource: CGMManagerDelegate {
                 )
                 return
             }
+            guard self.isCurrentActiveSource(for: cgmManager, in: fetchGlucoseManager) else { return }
             // Adjust app-specific NS Upload setting value when CGM setting is changed
             fetchGlucoseManager.settingsManager.settings.uploadGlucose = cgmManager.shouldSyncToRemoteService
 
             fetchGlucoseManager.updateGlucoseSource(
                 cgmGlucoseSourceType: fetchGlucoseManager.settingsManager.settings.cgm,
                 cgmGlucosePluginId: fetchGlucoseManager.settingsManager.settings.cgmPluginIdentifier,
-                newManager: cgmManager as? CGMManagerUI
+                newManager: cgmManager as? CGMManagerUI,
+                expectedGeneration: expectedGeneration
             )
 
             self.publishCGMStatus()

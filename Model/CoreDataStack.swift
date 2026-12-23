@@ -196,7 +196,7 @@ class CoreDataStack: ObservableObject {
                 guard let entityName = objectID.entity.name,
                       entityName == "BolusStored" || entityName == "TempBasalStored"
                 else { continue }
-                if let child = viewContext.registeredObject(for: objectID), !child.isFault {
+                if let child = viewContext.registeredObject(for: objectID), !child.isFault, !child.isDeleted {
                     for parentID in child.objectIDs(forRelationshipNamed: "pumpEvent") {
                         if let parent = viewContext.registeredObject(for: parentID), !parent.isFault, !parent.isDeleted {
                             viewContext.refresh(parent, mergeChanges: true)

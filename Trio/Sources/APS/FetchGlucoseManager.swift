@@ -9,10 +9,19 @@ import Swinject
 import UIKit
 
 protocol FetchGlucoseManager: SourceInfoProvider {
+    var activeSourceGeneration: UInt64 { get }
     func updateGlucoseSource(cgmGlucoseSourceType: CGMType, cgmGlucosePluginId: String, newManager: CGMManagerUI?)
+    func updateGlucoseSource(
+        cgmGlucoseSourceType: CGMType,
+        cgmGlucosePluginId: String,
+        newManager: CGMManagerUI?,
+        expectedGeneration: UInt64?
+    )
     func deleteGlucoseSource() async
+    func deleteGlucoseSource(expectedGeneration: UInt64?) async
     func removeCalibrations()
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose])
+    func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?)
     /// Pulls fresh readings from a non-BLE CGM source (e.g. Nightscout) when woken
     /// by a pump BLE heartbeat, bounded by a timeout so pump reads are never stalled.
     func fetchGlucoseForPumpHeartbeat() async
@@ -35,8 +44,31 @@ protocol FetchGlucoseManager: SourceInfoProvider {
 }
 
 extension FetchGlucoseManager {
+    var activeSourceGeneration: UInt64 { 0 }
+
     func updateGlucoseSource(cgmGlucoseSourceType: CGMType, cgmGlucosePluginId: String) {
         updateGlucoseSource(cgmGlucoseSourceType: cgmGlucoseSourceType, cgmGlucosePluginId: cgmGlucosePluginId, newManager: nil)
+    }
+
+    func updateGlucoseSource(
+        cgmGlucoseSourceType: CGMType,
+        cgmGlucosePluginId: String,
+        newManager: CGMManagerUI?,
+        expectedGeneration _: UInt64?
+    ) {
+        updateGlucoseSource(
+            cgmGlucoseSourceType: cgmGlucoseSourceType,
+            cgmGlucosePluginId: cgmGlucosePluginId,
+            newManager: newManager
+        )
+    }
+
+    func deleteGlucoseSource(expectedGeneration _: UInt64?) async {
+        await deleteGlucoseSource()
+    }
+
+    func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration _: UInt64?) {
+        newGlucoseFromCgmManager(newGlucose: newGlucose)
     }
 }
 
@@ -100,6 +132,7 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     private var sourceGeneration: UInt64 = 0
     private static let heartbeatGlucoseFetchTimeout: TimeInterval = 12
 
+    var activeSourceGeneration: UInt64 { currentSourceGeneration() }
     var currentSourceGenerationForTesting: UInt64 { currentSourceGeneration() }
 
     private func currentSourceGeneration() -> UInt64 {
@@ -184,7 +217,12 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     /// Combine pipeline CGM managers can send backfill glucose readings, which come
     /// right after a new glucose reading, typically.
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose]) {
-        let generation = currentSourceGeneration()
+        newGlucoseFromCgmManager(newGlucose: newGlucose, expectedGeneration: nil)
+    }
+
+    func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?) {
+        let generation = expectedGeneration ?? currentSourceGeneration()
+        guard currentSourceGeneration() == generation else { return }
         Task {
             await glucosePipelineGate.withLock {
                 guard currentSourceGeneration() == generation else { return }
@@ -322,7 +360,15 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     }
 
     @MainActor func deleteGlucoseSource() async {
+        await deleteGlucoseSource(expectedGeneration: nil)
+    }
+
+    @MainActor func deleteGlucoseSource(expectedGeneration: UInt64?) async {
+        if let expectedGeneration, currentSourceGeneration() != expectedGeneration {
+            return
+        }
         bumpSourceGeneration()
+        cgmManager?.cgmManagerDelegate = nil
         cgmManager = nil
         glucoseSource = nil
         settingsManager.settings.cgm = cgmDefaultModel.type
@@ -353,6 +399,23 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     }
 
     func updateGlucoseSource(cgmGlucoseSourceType: CGMType, cgmGlucosePluginId: String, newManager: CGMManagerUI?) {
+        updateGlucoseSource(
+            cgmGlucoseSourceType: cgmGlucoseSourceType,
+            cgmGlucosePluginId: cgmGlucosePluginId,
+            newManager: newManager,
+            expectedGeneration: nil
+        )
+    }
+
+    func updateGlucoseSource(
+        cgmGlucoseSourceType: CGMType,
+        cgmGlucosePluginId: String,
+        newManager: CGMManagerUI?,
+        expectedGeneration: UInt64?
+    ) {
+        if let expectedGeneration, currentSourceGeneration() != expectedGeneration {
+            return
+        }
         // if changed, remove all calibrations
         if self.cgmGlucoseSourceType != cgmGlucoseSourceType || self.cgmGlucosePluginId != cgmGlucosePluginId {
             bumpSourceGeneration()
