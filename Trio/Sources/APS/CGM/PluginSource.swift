@@ -149,6 +149,7 @@ extension PluginSource: CGMManagerDelegate {
             guard let self = self else { return }
 
             dispatchPrecondition(condition: .onQueue(self.processQueue))
+            guard (manager as AnyObject) === (self.cgmManager as AnyObject) else { return }
 
             debug(.deviceManager, " CGM Manager with identifier \(manager.pluginIdentifier) wants deletion")
             Task {
@@ -157,11 +158,12 @@ extension PluginSource: CGMManagerDelegate {
         }
     }
 
-    func cgmManager(_: CGMManager, hasNew readingResult: CGMReadingResult) {
+    func cgmManager(_ manager: CGMManager, hasNew readingResult: CGMReadingResult) {
         processQueue.async { [weak self] in
             guard let self = self else { return }
 
             dispatchPrecondition(condition: .onQueue(self.processQueue))
+            guard (manager as AnyObject) === (self.cgmManager as AnyObject) else { return }
 
             switch self.readCGMResult(readingResult: readingResult) {
             case let .success(glucose):

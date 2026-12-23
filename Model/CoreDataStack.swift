@@ -198,7 +198,7 @@ class CoreDataStack: ObservableObject {
                 else { continue }
                 if let child = viewContext.registeredObject(for: objectID), !child.isFault {
                     for parentID in child.objectIDs(forRelationshipNamed: "pumpEvent") {
-                        if let parent = viewContext.registeredObject(for: parentID) {
+                        if let parent = viewContext.registeredObject(for: parentID), !parent.isFault, !parent.isDeleted {
                             viewContext.refresh(parent, mergeChanges: true)
                             notifiedObjectIDs.insert(parentID)
                         }
@@ -210,7 +210,7 @@ class CoreDataStack: ObservableObject {
                 }
             }
             if !unmatchedBolusIDs.isEmpty || !unmatchedTempBasalIDs.isEmpty {
-                for case let parent as PumpEventStored in viewContext.registeredObjects where !parent.isFault {
+                for case let parent as PumpEventStored in viewContext.registeredObjects where !parent.isFault && !parent.isDeleted {
                     let matchesBolus = !unmatchedBolusIDs.isEmpty &&
                         parent.objectIDs(forRelationshipNamed: "bolus").contains(where: unmatchedBolusIDs.contains)
                     let matchesTempBasal = !unmatchedTempBasalIDs.isEmpty &&

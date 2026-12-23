@@ -253,9 +253,16 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
     }
 
     func setupPumpManager() {
-        accessLock.withLock {
+        let shouldArmHeartbeat: Bool = accessLock.withLock {
             let saved = rawPumpManager ?? UserDefaults.standard.legacyPumpManagerRawValue
             pumpManager = saved.flatMap { pumpManagerFromRawValue($0) }
+            return pumpManager != nil && !cgmProvidesBLEHeartbeat
+        }
+        if shouldArmHeartbeat {
+            updatePumpBLEHeartbeat(
+                lastCGMReadingDate: glucoseStorage.lastGlucoseDate(),
+                expectedCGMReadingInterval: lastPumpHeartbeatRequest?.expectedCGMReadingInterval
+            )
         }
     }
 
@@ -269,6 +276,11 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
         if providesBLEHeartbeat {
             lastPumpHeartbeatRequest = nil
             pumpManager?.setBLEHeartbeatRequest(nil)
+        } else if lastPumpHeartbeatRequest == nil {
+            updatePumpBLEHeartbeat(
+                lastCGMReadingDate: glucoseStorage.lastGlucoseDate(),
+                expectedCGMReadingInterval: nil
+            )
         }
     }
 

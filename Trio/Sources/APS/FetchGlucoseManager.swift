@@ -357,11 +357,14 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         if self.cgmGlucoseSourceType != cgmGlucoseSourceType || self.cgmGlucosePluginId != cgmGlucosePluginId {
             bumpSourceGeneration()
             removeCalibrations()
+            cgmManager?.cgmManagerDelegate = nil
             cgmManager = nil
             glucoseSource = nil
         } else if let manager = newManager,
                   (manager as AnyObject) !== cgmManager.map({ $0 as AnyObject }) {
             bumpSourceGeneration()
+            cgmManager?.cgmManagerDelegate = nil
+            glucoseSource = nil
         }
 
         self.cgmGlucoseSourceType = cgmGlucoseSourceType
@@ -428,6 +431,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         // Start background task
         var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
         backgroundTaskID = startBackgroundTask(withName: "Glucose Store and Heartbeat Decision")
+        defer {
+            endBackgroundTaskSafely(&backgroundTaskID, taskName: "Glucose Store and Heartbeat Decision")
+        }
 
         // Check if sensor emitted calibrations
         let calibrations = glucose.filter { $0.mbg != nil }
@@ -437,7 +443,6 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         }
 
         guard newGlucose.isNotEmpty else {
-            endBackgroundTaskSafely(&backgroundTaskID, taskName: "Glucose Store and Heartbeat Decision")
             return
         }
 
@@ -455,7 +460,6 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         filtered = glucoseStorage.filterTooFrequentGlucose(filteredByDate, at: syncDate)
 
         guard filtered.isNotEmpty else {
-            endBackgroundTaskSafely(&backgroundTaskID, taskName: "Glucose Store and Heartbeat Decision")
             return
         }
         debug(.deviceManager, "New glucose found")
@@ -479,8 +483,6 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         }
 
         TelemetryClient.shared.checkAndSendIfOverdueInBackground()
-
-        endBackgroundTaskSafely(&backgroundTaskID, taskName: "Glucose Store and Heartbeat Decision")
     }
 
     func sourceInfo() -> [String: Any]? {
