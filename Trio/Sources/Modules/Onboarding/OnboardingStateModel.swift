@@ -86,30 +86,17 @@ extension Onboarding {
 
         // MARK: - Units and Pump Omboarding Option
 
-        var units: GlucoseUnits = .mgdL
-        private var selectedPumpOption: PumpCatalogEntry?
-        var pumpOptionForOnboardingUnits: PumpCatalogEntry {
-            get {
-                // let user edit selection and return user-selection, if present
-                if let selected = selectedPumpOption {
-                    return selected
-                }
-
-                // Users upgrading from a pre-onboarding Trio already have a pump manager, so preselect it.
-                // Matching on pluginIdentifier also picks up the legacy Omnipod identifiers, which the old
-                // downcast cascade could not.
-                let defaultOption = apsManager?.pumpManager
-                    .map { DeviceCatalog.onboardingPump(forPersistedIdentifier: $0.pluginIdentifier) }
-                    ?? DeviceCatalog.defaultOnboardingPump
-
-                // cache it so picker can stay in sync
-                selectedPumpOption = defaultOption
-
-                return defaultOption
+        var units: GlucoseUnits = .mgdL {
+            didSet {
+                guard units != oldValue else { return }
+                // Both pickers store mg/dL. The mmol/L display omits duplicate labels.
+                projectISF()
+                projectTargets()
             }
-            set {
-                selectedPumpOption = newValue
-            }
+        }
+
+        var pumpOptionForOnboardingUnits = DeviceCatalog.defaultOnboardingPump {
+            didSet { projectBasal() }
         }
 
         // MARK: - Time Values (shared)
@@ -127,9 +114,7 @@ extension Onboarding {
         // MARK: - Basal Profile
 
         var basalRatePickerSetting: PickerSetting {
-            // Deliberately reads the stored value, not the getter: before the user picks anything this stays nil
-            // and falls back to the default pump's bounds, which is the pre-catalog behaviour.
-            let capability = (selectedPumpOption ?? DeviceCatalog.defaultOnboardingPump).basalCapability
+            let capability = pumpOptionForOnboardingUnits.basalCapability
             return PickerSetting(
                 value: 0.1,
                 step: capability.step,
@@ -139,8 +124,8 @@ extension Onboarding {
             )
         }
 
-        var basalProfileItems: [BasalProfileEditor.Item] = []
-        var initialBasalProfileItems: [BasalProfileEditor.Item] = []
+        private(set) var basalProfileItems: [BasalProfileEditor.Item] = []
+        private var basalValues: [TherapySettingItem] = []
         var basalProfileTimeValues: [TimeInterval] { sharedTimeValues }
         var basalProfileRateValues: [Decimal] { settingsProvider.generatePickerValues(from: basalRatePickerSetting, units: units)
         }
@@ -148,16 +133,16 @@ extension Onboarding {
         // MARK: - Insulin Sensitivity Factor (ISF)
 
         var sensitivityPickerSetting = PickerSetting(value: 200, step: 1, min: 9, max: 540, type: .glucose)
-        var isfItems: [ISFEditor.Item] = []
-        var initialISFItems: [ISFEditor.Item] = []
+        private(set) var isfItems: [ISFEditor.Item] = []
+        private var isfValues: [TherapySettingItem] = []
         var isfTimeValues: [TimeInterval] { sharedTimeValues }
         var isfRateValues: [Decimal] { settingsProvider.generatePickerValues(from: sensitivityPickerSetting, units: units) }
 
         // MARK: - Glucose Targets
 
         let letTargetPickerSetting = PickerSetting(value: 110, step: 1, min: 72, max: 180, type: .glucose)
-        var targetItems: [TargetsEditor.Item] = []
-        var initialTargetItems: [TargetsEditor.Item] = []
+        private(set) var targetItems: [TargetsEditor.Item] = []
+        private var targetValues: [TherapySettingItem] = []
         var targetTimeValues: [TimeInterval] { sharedTimeValues }
         var targetRateValues: [Decimal] { settingsProvider.generatePickerValues(from: letTargetPickerSetting, units: units) }
 
@@ -215,6 +200,11 @@ extension Onboarding {
         // MARK: - Subscribe
 
         override func subscribe() {
+            // Establish the correct step before reading the saved schedule.
+            if let manager = apsManager?.pumpManager {
+                pumpOptionForOnboardingUnits = DeviceCatalog.onboardingPump(forPersistedIdentifier: manager.pluginIdentifier)
+            }
+
             // Keychain items are not removed, even after uninstalling the app. Attempt to read them initially.
             nightscoutUrl = keychain.getValue(String.self, forKey: NightscoutConfig.Config.urlKey) ?? ""
             nightscoutSecret = keychain.getValue(String.self, forKey: NightscoutConfig.Config.secretKey) ?? ""
@@ -262,96 +252,14 @@ extension Onboarding {
             return formatter
         }
 
-        /// Remaps therapy items affected by a glucose unit change (mg/dL vs mmol/L).
-        ///
-        /// This function updates glucose target and insulin sensitivity (ISF) items to use the closest valid index
-        /// from the newly available rate arrays, preserving the original value intent.
-        ///
-        /// Call this after the user changes the unit selection.
-        ///
-        /// See also: `UnitSelectionStepView` `.onChange()` handlers.
-        func remapTherapyItemsForChangedUnits() {
-            // Targets
-            targetItems = targetItems.map { item in
-                let newLowIndex = closestIndex(for: targetRateValues[item.lowIndex], in: targetRateValues)
-                let newTimeIndex = closestIndex(for: targetTimeValues[item.timeIndex], in: targetTimeValues)
-                return TargetsEditor.Item(lowIndex: newLowIndex, highIndex: newLowIndex, timeIndex: newTimeIndex)
-            }
-
-            // ISF
-            isfItems = isfItems.map { item in
-                let newRateIndex = closestIndex(for: isfRateValues[item.rateIndex], in: isfRateValues)
-                let newTimeIndex = closestIndex(for: isfTimeValues[item.timeIndex], in: isfTimeValues)
-                return ISFEditor.Item(rateIndex: newRateIndex, timeIndex: newTimeIndex)
-            }
-        }
-
-        /// Remaps therapy items affected by a pump model change.
-        ///
-        /// Updates basal profile items to use the closest valid index from
-        /// the updated basal rate and time arrays, preserving the user's settings
-        /// as closely as possible when switching between pump models.
-        ///
-        /// If an imported item's `rateIndex` or `timeIndex` exceeds the bounds of the
-        /// current pump's allowed values, it is clamped to the last valid index to avoid
-        /// crashes and preserve data integrity. A debug message is logged if clamping occurs.
-        ///
-        /// Call this after the user selects a new pump model.
-        ///
-        /// See also: `UnitSelectionStepView` `.onChange()` handlers.
-        func remapTherapyItemsForChangedPumpModel() {
-            let maxValidRateIndex = max(basalProfileRateValues.count - 1, 0)
-            let maxValidTimeIndex = max(basalProfileTimeValues.count - 1, 0)
-
-            basalProfileItems = basalProfileItems.map { item in
-                let safeRateIndex = min(item.rateIndex, maxValidRateIndex)
-                let safeTimeIndex = min(item.timeIndex, maxValidTimeIndex)
-
-                let originalRate = basalProfileRateValues[safeRateIndex]
-                let originalTime = basalProfileTimeValues[safeTimeIndex]
-
-                let newRateIndex = closestIndex(for: originalRate, in: basalProfileRateValues)
-                let newTimeIndex = closestIndex(for: originalTime, in: basalProfileTimeValues)
-
-                if safeRateIndex != item.rateIndex {
-                    debug(.default, "⚠️ rateIndex \(item.rateIndex) out of bounds; clamped to \(safeRateIndex)")
-                }
-
-                return BasalProfileEditor.Item(rateIndex: newRateIndex, timeIndex: newTimeIndex)
-            }
-        }
-
         // MARK: - Fetch existing therapy settings from file
 
-        /// Loads existing therapy settings from the provider and maps them into UI editor items.
-        ///
-        /// This function processes therapy-related configurations (glucose targets, basal rates,
-        /// carb ratios, and insulin sensitivity factors) stored in file-backed models from the provider.
-        /// It calculates the closest matching indices for time and rate values to map them to corresponding
-        /// `Editor.Item` models for use in the UI.
-        ///
-        /// - Populates:
-        ///   - `targetItems` and `initialTargetItems` with glucose target entries.
-        ///   - `basalProfileItems` and `initialBasalProfileItems` with basal rate entries.
-        ///   - `carbRatioItems` and `initialCarbRatioItems` with carbohydrate ratio entries.
-        ///   - `isfItems` and `initialISFItems` with insulin sensitivity factor entries.
         func fetchExistingTherapySettingsFromFile() {
-            targetItems = provider.glucoseTargetsOnFile.targets.map { value in
-                let timeIndex = closestIndex(for: TimeInterval(Double(value.offset * 60)), in: targetTimeValues)
-                let lowIndex = closestIndex(for: value.low, in: targetRateValues)
-                let highIndex = closestIndex(for: value.high, in: targetRateValues)
-                return TargetsEditor.Item(lowIndex: lowIndex, highIndex: highIndex, timeIndex: timeIndex)
-            }
-            initialTargetItems = targetItems
-                .map { TargetsEditor.Item(lowIndex: $0.lowIndex, highIndex: $0.highIndex, timeIndex: $0.timeIndex) }
-
-            basalProfileItems = provider.basalProfileOnFile.map { value in
-                let timeIndex = closestIndex(for: TimeInterval(Double(value.minutes * 60)), in: basalProfileTimeValues)
-                let rateIndex = closestIndex(for: value.rate, in: basalProfileRateValues)
-                return BasalProfileEditor.Item(rateIndex: rateIndex, timeIndex: timeIndex)
-            }
-            initialBasalProfileItems = basalProfileItems
-                .map { BasalProfileEditor.Item(rateIndex: $0.rateIndex, timeIndex: $0.timeIndex) }
+            loadTherapySchedules(
+                basal: provider.basalProfileOnFile,
+                sensitivities: provider.isfOnFile.sensitivities,
+                targets: provider.glucoseTargetsOnFile.targets
+            )
 
             carbRatioItems = provider.carbRatiosOnFile.schedule.map { value in
                 let timeIndex = closestIndex(for: TimeInterval(Double(value.offset * 60)), in: carbRatioTimeValues)
@@ -360,15 +268,19 @@ extension Onboarding {
             }
 
             initialCarbRatioItems = carbRatioItems.map { CarbRatioEditor.Item(rateIndex: $0.rateIndex, timeIndex: $0.timeIndex) }
+        }
 
-            isfItems = provider.isfOnFile.sensitivities.map { value in
-                let timeIndex = closestIndex(for: TimeInterval(Double(value.offset * 60)), in: isfTimeValues)
-                let rateIndex = closestIndex(for: value.sensitivity, in: isfRateValues)
-
-                return ISFEditor.Item(rateIndex: rateIndex, timeIndex: timeIndex)
-            }
-
-            initialISFItems = isfItems.map { ISFEditor.Item(rateIndex: $0.rateIndex, timeIndex: $0.timeIndex) }
+        // Retain the entered values, including those between steps on the initial pump.
+        // A picker index is only valid for the scale on which it was created.
+        func loadTherapySchedules(
+            basal: [BasalProfileEntry], sensitivities: [InsulinSensitivityEntry], targets: [BGTargetEntry]
+        ) {
+            basalValues = basal.map { TherapySettingItem(time: Double($0.minutes * 60), value: $0.rate) }
+            isfValues = sensitivities.map { TherapySettingItem(time: Double($0.offset * 60), value: $0.sensitivity) }
+            targetValues = targets.map { TherapySettingItem(time: Double($0.offset * 60), value: $0.low) }
+            projectBasal()
+            projectISF()
+            projectTargets()
         }
 
         /// Total insulin a basal schedule delivers over 24 hours.
@@ -442,20 +354,23 @@ extension Onboarding {
 
         // MARK: - Get Therapy Items
 
-        /// Converts ISF editor items to a list of `TherapySettingItem`.
-        /// - Returns: Sorted list of therapy setting items based on ISF.
-        func getISFTherapyItems() -> [TherapySettingItem] {
-            getTherapyItems(from: isfItems, rateValues: isfRateValues, timeValues: isfTimeValues)
+        // A row carries the same identity through sorting, editing and deletion.
+        // In particular, deleting midnight moves another row to midnight.
+        private func displayed(_ rows: [TherapySettingItem], rates: [Decimal]) -> [TherapySettingItem] {
+            rows.map { source in
+                var row = source
+                row.value = rates[closestIndex(for: source.value, in: rates)]
+                row.time = sharedTimeValues[closestIndex(for: source.time, in: sharedTimeValues)]
+                return row
+            }.sorted { $0.time < $1.time }
         }
 
-        /// Converts basal profile editor items to a list of `TherapySettingItem`.
-        /// - Returns: Sorted list of therapy setting items based on basal rates.
+        func getISFTherapyItems() -> [TherapySettingItem] {
+            displayed(isfValues, rates: isfRateValues)
+        }
+
         func getBasalTherapyItems() -> [TherapySettingItem] {
-            getTherapyItems(
-                from: basalProfileItems,
-                rateValues: basalProfileRateValues,
-                timeValues: basalProfileTimeValues
-            )
+            displayed(basalValues, rates: basalProfileRateValues)
         }
 
         /// Converts carb ratio editor items to a list of `TherapySettingItem`.
@@ -464,15 +379,8 @@ extension Onboarding {
             getTherapyItems(from: carbRatioItems, rateValues: carbRatioRateValues, timeValues: carbRatioTimeValues)
         }
 
-        /// Converts glucose target editor items to a list of `TherapySettingItem`.
-        /// - Returns: Sorted list of therapy setting items based on glucose targets.
         func getTargetTherapyItems() -> [TherapySettingItem] {
-            targetItems.map {
-                TherapySettingItem(
-                    time: targetTimeValues[$0.timeIndex],
-                    value: targetRateValues[$0.lowIndex]
-                )
-            }.sorted { $0.time < $1.time }
+            displayed(targetValues, rates: targetRateValues)
         }
 
         /// Generic helper to convert any type of editor item into therapy setting items.
@@ -496,12 +404,32 @@ extension Onboarding {
 
         // MARK: - Unified Update Methods
 
+        // Editors publish their displayed rows even on appearance. Retain the exact source
+        // value for unchanged rows when another row was edited on a coarser scale.
+        private func mergedValues(
+            input: [TherapySettingItem], displayed: [TherapySettingItem], original: [TherapySettingItem]
+        ) -> [TherapySettingItem] {
+            input.map { item in
+                guard let prior = displayed.first(where: { $0.id == item.id }), prior.value == item.value,
+                      let source = original.first(where: { $0.id == item.id }) else { return item }
+                var retained = item
+                retained.value = source.value
+                return retained
+            }
+        }
+
         /// Updates the ISF editor items based on the provided therapy setting items.
         /// - Parameter therapyItems: The list of therapy items to update from.
         func updateISF(from therapyItems: [TherapySettingItem]) {
-            isfItems = therapyItems.map {
+            isfValues = mergedValues(input: therapyItems, displayed: getISFTherapyItems(), original: isfValues)
+            projectISF()
+        }
+
+        private func projectISF() {
+            let rates = isfRateValues
+            isfItems = isfValues.map {
                 ISFEditor.Item(
-                    rateIndex: closestIndex(for: $0.value, in: isfRateValues),
+                    rateIndex: closestIndex(for: $0.value, in: rates),
                     timeIndex: closestIndex(for: $0.time, in: isfTimeValues)
                 )
             }.sorted { $0.timeIndex < $1.timeIndex }
@@ -510,9 +438,15 @@ extension Onboarding {
         /// Updates the basal rate editor items based on the provided therapy setting items.
         /// - Parameter therapyItems: The list of therapy items to update from.
         func updateBasal(from therapyItems: [TherapySettingItem]) {
-            basalProfileItems = therapyItems.map {
+            basalValues = mergedValues(input: therapyItems, displayed: getBasalTherapyItems(), original: basalValues)
+            projectBasal()
+        }
+
+        private func projectBasal() {
+            let rates = basalProfileRateValues
+            basalProfileItems = basalValues.map {
                 BasalProfileEditor.Item(
-                    rateIndex: closestIndex(for: $0.value, in: basalProfileRateValues),
+                    rateIndex: closestIndex(for: $0.value, in: rates),
                     timeIndex: closestIndex(for: $0.time, in: basalProfileTimeValues)
                 )
             }.sorted { $0.timeIndex < $1.timeIndex }
@@ -532,8 +466,14 @@ extension Onboarding {
         /// Updates the glucose target editor items based on the provided therapy setting items.
         /// - Parameter therapyItems: The list of therapy items to update from.
         func updateTargets(from therapyItems: [TherapySettingItem]) {
-            targetItems = therapyItems.map {
-                let rateIndex = closestIndex(for: $0.value, in: targetRateValues)
+            targetValues = mergedValues(input: therapyItems, displayed: getTargetTherapyItems(), original: targetValues)
+            projectTargets()
+        }
+
+        private func projectTargets() {
+            let rates = targetRateValues
+            targetItems = targetValues.map {
+                let rateIndex = closestIndex(for: $0.value, in: rates)
                 let timeIndex = closestIndex(for: $0.time, in: targetTimeValues)
 
                 return TargetsEditor.Item(
@@ -548,22 +488,12 @@ extension Onboarding {
 
         /// Adds a default ISF editor item at 00:00 with a standard sensitivity value.
         func addInitialISF() {
-            addInitialItem(
-                defaultValue: 200,
-                rateValues: isfRateValues,
-                assign: { isfItems = $0 },
-                makeItem: ISFEditor.Item.init
-            )
+            updateISF(from: [TherapySettingItem(time: 0, value: 200)])
         }
 
         /// Adds a default basal rate editor item at 00:00 with a typical rate value.
         func addInitialBasalRate() {
-            addInitialItem(
-                defaultValue: 0.1,
-                rateValues: basalProfileRateValues,
-                assign: { basalProfileItems = $0 },
-                makeItem: BasalProfileEditor.Item.init
-            )
+            updateBasal(from: [TherapySettingItem(time: 0, value: 0.1)])
         }
 
         /// Adds a default carb ratio editor item at 00:00 with a standard ratio.
@@ -578,9 +508,7 @@ extension Onboarding {
 
         /// Adds a default glucose target item at 00:00 with a typical target value.
         func addInitialTarget() {
-            let timeIndex = 0
-            let rateIndex = closestIndex(for: 110, in: targetRateValues)
-            targetItems = [TargetsEditor.Item(lowIndex: rateIndex, highIndex: rateIndex, timeIndex: timeIndex)]
+            updateTargets(from: [TherapySettingItem(time: 0, value: 110)])
         }
 
         /// Adds an initial therapy setting item for a given editor item type.
@@ -610,19 +538,22 @@ extension Onboarding {
         /// Removes duplicate entries from `basalProfileItems`, ensures sorting by time index,
         /// and forces the first entry to start at 00:00 (timeIndex 0).
         func validateBasal() {
-            basalProfileItems = validated(items: basalProfileItems, timeIndexKeyPath: \.timeIndex)
+            basalValues = validated(items: basalValues, timeIndexKeyPath: \.time)
+            projectBasal()
         }
 
         /// Removes duplicate entries from `isfItems`, ensures sorting by time index,
         /// and forces the first entry to start at 00:00 (timeIndex 0).
         func validateISF() {
-            isfItems = validated(items: isfItems, timeIndexKeyPath: \.timeIndex)
+            isfValues = validated(items: isfValues, timeIndexKeyPath: \.time)
+            projectISF()
         }
 
         /// Removes duplicate entries from `targetItems`, ensures sorting by time index,
         /// and forces the first entry to start at 00:00 (timeIndex 0).
         func validateTarget() {
-            targetItems = validated(items: targetItems, timeIndexKeyPath: \.timeIndex)
+            targetValues = validated(items: targetValues, timeIndexKeyPath: \.time)
+            projectTargets()
         }
 
         /// Removes duplicates, sorts by time, and ensures the first entry starts at 00:00.
@@ -630,7 +561,9 @@ extension Onboarding {
         ///   - items: The list of items to validate.
         ///   - timeIndexKeyPath: A writable key path to the timeIndex property.
         /// - Returns: A validated and sorted list of items with the first entry at 00:00.
-        private func validated<T: Hashable>(items: [T], timeIndexKeyPath: WritableKeyPath<T, Int>) -> [T] {
+        private func validated<T: Hashable, Time: Comparable & ExpressibleByIntegerLiteral>(
+            items: [T], timeIndexKeyPath: WritableKeyPath<T, Time>
+        ) -> [T] {
             var result = Array(Set(items)).sorted { $0[keyPath: timeIndexKeyPath] < $1[keyPath: timeIndexKeyPath] }
             if !result.isEmpty, result[0][keyPath: timeIndexKeyPath] != 0 {
                 result[0][keyPath: timeIndexKeyPath] = 0
@@ -640,7 +573,7 @@ extension Onboarding {
 
         // MARK: - Save
 
-        /// Saves the carb ratio items to file storage and sets them as initial values.
+        /// Saves the carb ratio items to file storage.
         func saveCarbRatios() {
             let schedule = carbRatioItems.map { item in
                 let time = timeFormatter.string(from: Date(timeIntervalSince1970: carbRatioTimeValues[item.timeIndex]))
@@ -652,7 +585,7 @@ extension Onboarding {
             initialCarbRatioItems = carbRatioItems
         }
 
-        /// Saves the basal profile items to file storage and sets them as initial values.
+        /// Saves the basal profile items to file storage.
         func saveBasalProfile() {
             let profile = basalProfileItems.map { item in
                 let time = timeFormatter.string(from: Date(timeIntervalSince1970: basalProfileTimeValues[item.timeIndex]))
@@ -661,33 +594,39 @@ extension Onboarding {
                 return BasalProfileEntry(start: time, minutes: offset, rate: rate)
             }
             fileStorage.save(profile, as: OpenAPS.Settings.basalProfile)
-            initialBasalProfileItems = basalProfileItems
         }
 
-        /// Saves the insulin sensitivity (ISF) items to file storage and sets them as initial values.
+        // A mmol/L picker may use the same label for two adjacent mg/dL values.
+        // Keep the original integer if it is in range and renders identically.
+        func glucoseRowsForStorage(_ rows: [TherapySettingItem], setting: PickerSetting) -> [TherapySettingItem] {
+            let options = settingsProvider.generatePickerValues(from: setting, units: units)
+            return displayed(rows, rates: options).map { row in
+                guard let source = rows.first(where: { $0.id == row.id }),
+                      (setting.min ... setting.max).contains(source.value),
+                      source.value == Decimal(NSDecimalNumber(decimal: source.value).intValue),
+                      source.value.asUnit(units) == row.value.asUnit(units) else { return row }
+                var exact = row
+                exact.value = source.value
+                return exact
+            }
+        }
+
         func saveISFValues() {
-            let sensitivities = isfItems.map { item in
-                let time = timeFormatter.string(from: Date(timeIntervalSince1970: isfTimeValues[item.timeIndex]))
-                let offset = Int(isfTimeValues[item.timeIndex] / 60)
-                let value = isfRateValues[item.rateIndex]
-                return InsulinSensitivityEntry(sensitivity: value, offset: offset, start: time)
+            let sensitivities = glucoseRowsForStorage(isfValues, setting: sensitivityPickerSetting).map { item in
+                let time = timeFormatter.string(from: Date(timeIntervalSince1970: item.time))
+                return InsulinSensitivityEntry(sensitivity: item.value, offset: Int(item.time / 60), start: time)
             }
             let profile = InsulinSensitivities(units: .mgdL, userPreferredUnits: .mgdL, sensitivities: sensitivities)
             fileStorage.save(profile, as: OpenAPS.Settings.insulinSensitivities)
-            initialISFItems = isfItems
         }
 
-        /// Saves the glucose target items to file storage and sets them as initial values.
         func saveTargets() {
-            let targets = targetItems.map { item in
-                let time = timeFormatter.string(from: Date(timeIntervalSince1970: targetTimeValues[item.timeIndex]))
-                let offset = Int(targetTimeValues[item.timeIndex] / 60)
-                let value = targetRateValues[item.lowIndex]
-                return BGTargetEntry(low: value, high: value, start: time, offset: offset)
+            let targets = glucoseRowsForStorage(targetValues, setting: letTargetPickerSetting).map { item in
+                let time = timeFormatter.string(from: Date(timeIntervalSince1970: item.time))
+                return BGTargetEntry(low: item.value, high: item.value, start: time, offset: Int(item.time / 60))
             }
             let profile = BGTargets(units: .mgdL, userPreferredUnits: .mgdL, targets: targets)
             fileStorage.save(profile, as: OpenAPS.Settings.bgTargets)
-            initialTargetItems = targetItems
         }
 
         /// Persists all onboarding data by applying settings and saving therapy values.

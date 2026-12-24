@@ -182,26 +182,7 @@ extension Onboarding.StateModel {
         /// If not done here, this may lead to index-out-of-bound errors for users importing mmol/L settings.
         units = userPreferredUnitsFromImport.contains("mmol") ? .mmolL : .mgdL
 
-        // Parse: targetsProfile → targetItems
-        targetItems = targetsProfile.targets.map { entry in
-            let timeIndex = targetTimeValues.firstIndex(where: { Int($0) == entry.offset * 60 }) ?? 0
-            let lowIndex = targetRateValues.enumerated().min(by: {
-                abs($0.element - entry.low) < abs($1.element - entry.low)
-            })?.offset ?? 0
-
-            return TargetsEditor.Item(lowIndex: lowIndex, highIndex: lowIndex, timeIndex: timeIndex)
-        }
-        initialTargetItems = targetItems
-
-        // Parse: basals → basalProfileItems
-        basalProfileItems = basals.map { entry in
-            let timeIndex = basalProfileTimeValues.firstIndex(where: { Int($0) == entry.minutes * 60 }) ?? 0
-            let rateIndex = basalProfileRateValues.enumerated().min(by: {
-                abs($0.element - entry.rate) < abs($1.element - entry.rate)
-            })?.offset ?? 0
-            return BasalProfileEditor.Item(rateIndex: rateIndex, timeIndex: timeIndex)
-        }
-        initialBasalProfileItems = basalProfileItems
+        loadTherapySchedules(basal: basals, sensitivities: sensitivitiesProfile.sensitivities, targets: targetsProfile.targets)
 
         // Parse: carbratiosProfile → carbRatioItems
         carbRatioItems = carbratiosProfile.schedule.map { entry in
@@ -212,17 +193,6 @@ extension Onboarding.StateModel {
             return CarbRatioEditor.Item(rateIndex: rateIndex, timeIndex: timeIndex)
         }
         initialCarbRatioItems = carbRatioItems
-
-        // Parse: sensitivitiesProfile → isfItems
-        isfItems = sensitivitiesProfile.sensitivities.map { entry in
-            let timeIndex = isfTimeValues.firstIndex(where: { Int($0) == entry.offset * 60 }) ?? 0
-            let rateIndex = isfRateValues.enumerated().min(by: {
-                abs($0.element - entry.sensitivity) < abs($1.element - entry.sensitivity)
-            })?.offset ?? 0
-
-            return ISFEditor.Item(rateIndex: rateIndex, timeIndex: timeIndex)
-        }
-        initialISFItems = isfItems
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             self.nightscoutImportStatus = .finished
