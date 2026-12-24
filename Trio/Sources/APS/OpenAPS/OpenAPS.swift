@@ -158,7 +158,30 @@ final class OpenAPS {
         let pumpHistory: [PumpEventStored] = filteredObjectIds
             .compactMap { context.object(with: $0) as? PumpEventStored }
 
-        return pumpHistory.flatMap { $0.toPumpHistoryEvents() }
+        // A corrected Walnut projection can have both zero rate and zero
+        // duration. Once converted to oref it looks exactly like a real cancel.
+        // Match the source and measured interval while the raw ID is available.
+        func hex(_ text: String) -> String { text.utf8.map { String(format: "%02x", $0) }.joined() }
+        let apex = hex("apex:")
+        let measured = hex(":basal-period:")
+        let projections = [":tbr:", ":op:", ":basal-continued:"].map(hex)
+        let periods = pumpHistory.compactMap { row -> (pump: String, span: Range<Date>)? in
+            guard let id = row.syncIdentifier, id.hasPrefix(apex), let marker = id.range(of: measured),
+                  let basal = row.tempBasal, let start = basal.startDate, let end = basal.endDate,
+                  start < end else { return nil }
+            return (String(id[..<marker.lowerBound]), start ..< end)
+        }
+        return pumpHistory.flatMap { row -> [PumpHistoryEvent] in
+            if !row.isMutable, let basal = row.tempBasal, !basal.isScheduledBasal,
+               let start = basal.startDate, start == basal.endDate, basal.deliveredUnits?.doubleValue == 0,
+               let id = row.syncIdentifier, id.hasPrefix(apex),
+               periods.contains(where: { period in
+                   period.span.contains(start) && projections.contains { id.hasPrefix(period.pump + $0) }
+               }) {
+                return []
+            }
+            return row.toPumpHistoryEvents()
+        }
     }
 
     private func createSimulatedBolusEvent(simulatedBolusAmount: Decimal) -> PumpHistoryEvent {
