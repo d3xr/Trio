@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Trio++ CGM: everything a Trio CGM manager needs, without LoopKit. Combines the
+// driver bridge with the core session, reading gate, connection supervisor and a
+// local diagnostics log. The LoopKit manager in Adapter/ is a thin wrapper, so this
+// whole path can be exercised on Linux against simulated peripherals.
+import Foundation
+import TrioPlusCGMCore
+
+public struct SourceState: Codable, Equatable, Sendable {
+    public var session: SensorSession
+    public var identity: SensorIdentity
+    public var lastDeliveredDate: Date?
+    public var latest: LatestReading?
+    public var batteryPercent: Int?
+    public var connection: SensorConnectionState = .idle
+    public var userDisconnected = false
+    public var gs1StartAuthorized = false
+    public var lastGap: Date?
+    public var counters = Counters()
+
+    public struct LatestReading: Codable, Equatable, Sendable {
+        public var date: Date
+        public var mgdl: Int
+        public var ratePerMinute: Double?
+    }
+
+    public struct Counters: Codable, Equatable, Sendable {
+        public var accepted = 0
+        public var rejected: [String: Int] = [:]
+        public var gaps = 0
+        public var reconnects = 0
+        public var driverRecreations = 0
+    }
+
+    public init(model: CGMModel, identity: SensorIdentity) {
+        session = SensorSession(model: model, sensorIdentifier: identity.primary)
+        self.identity = identity
+    }
+}
+
+public struct DiagnosticLine: Codable, Equatable, Sendable {
+    public let date: Date
+    public let text: String
+}
+
+public final class SourceController {
+    public private(set) var state: SourceState
+    public private(set) var diagnostics: [DiagnosticLine] = []
+    public var maximumDiagnostics = 500
+
+    /// Accepted glucose, oldest first; called on the main queue.
+    public var onGlucose: (([AcceptedReading]) -> Void)?
+    /// Any state change worth persisting or redisplaying.
+    public var onStateChange: ((SourceState) -> Void)?
+
+    private var bridge: XDripDriverBridge?
+    private var gate: ReadingGate
+    private var supervisor: ConnectionSupervisor
+    private let now: () -> Date
+    private let makeBridge: (CGMModel, SensorIdentity, Bool) -> XDripDriverBridge
+
+    public init(state: SourceState, now: @escaping () -> Date = Date.init,
+                makeBridge: @escaping (CGMModel, SensorIdentity, Bool) -> XDripDriverBridge = {
+                    XDripDriverBridge(model: $0, identity: $1, gs1StartAuthorized: $2)
+                })
+    {
+        var restored = state
+        restored.session.restoreAfterRelaunch()
+        self.state = restored
+        self.now = now
+        self.makeBridge = makeBridge
+        gate = ReadingGate(lastDeliveredDate: state.lastDeliveredDate)
+        supervisor = ConnectionSupervisor(now: now())
+        supervisor.noteUserDisconnect(state.userDisconnected, at: now())
+        if let last = state.latest?.date { supervisor.noteReading(at: last) }
+    }
+
+    public var model: CGMModel { state.session.model }
+    public var isRunning: Bool { bridge?.isRunning == true }
+    public var driverStatus: String? { bridge?.driverStatus }
+
+    public func lifecycle() -> SensorLifecycle { state.session.lifecycle(at: now()) }
+    public func inSignalLoss() -> Bool { supervisor.inSignalLoss(now: now()) }
+
+    // MARK: - commands
+
+    /// Starts (or restarts after app launch) the driver. Sends nothing to the sensor
+    /// beyond what the driver needs to connect and read.
+    @discardableResult
+    public func connect() -> DriverStartError? {
+        state.userDisconnected = false
+        supervisor.noteUserDisconnect(false, at: now())
+        return startBridge(reason: "connect")
+    }
+
+    /// Stops Bluetooth for this sensor. Local only: nothing is written to the sensor.
+    public func disconnect() {
+        var command = SensorCommandRecord(kind: .disconnect, requestedAt: now())
+        bridge?.stop()
+        bridge = nil
+        command.confirm(at: now(), detail: "Bluetooth released locally")
+        state.session.lastCommand = command
+        state.userDisconnected = true
+        state.connection = .idle
+        supervisor.noteUserDisconnect(true, at: now())
+        log("Disconnected by user")
+        changed()
+    }
+
+    /// Records the user's activation request and passes it to the driver. The record stays
+    /// `.requested` until the sensor itself reports a start; a driver refusal is shown as failed.
+    public func requestActivation() -> Bool {
+        guard model.capabilities.activation.isOffered else { return false }
+        var command = SensorCommandRecord(kind: .activate, requestedAt: now())
+        guard let bridge, bridge.requestActivation() else {
+            command.fail(at: now(), detail: "This sensor has no separate start command in Trio++")
+            state.session.lastCommand = command
+            changed()
+            return false
+        }
+        state.session.lastCommand = command
+        log("Activation requested by user")
+        changed()
+        return true
+    }
+
+    /// GS1 only: the user accepts that the first history request may start an unused sensor.
+    public func authorizeGS1Start(_ authorized: Bool) {
+        guard model == .sibionicsGS1CN else { return }
+        state.gs1StartAuthorized = authorized
+        if isRunning { restartBridge(reason: "GS1 start authorization changed") }
+        changed()
+    }
+
+    public func forgetBluetoothIdentifier() {
+        state.session.bluetoothIdentifier = nil
+        if isRunning { restartBridge(reason: "Bluetooth identifier forgotten") }
+        changed()
+    }
+
+    public func selectBluetoothIdentifier(_ id: UUID) {
+        state.session.bluetoothIdentifier = id
+        if isRunning { restartBridge(reason: "Bluetooth identifier selected") }
+        changed()
+    }
+
+    /// Adopt the newest glucose date Trio already holds (source switch or restore).
+    public func adoptHostLastGlucose(_ date: Date?) {
+        gate.adoptHostLastGlucose(date)
+        state.lastDeliveredDate = gate.lastDeliveredDate
+    }
+
+    /// Called every minute by the host and on BLE heartbeats.
+    public func tick() {
+        switch supervisor.tick(now: now()) {
+        case .none: break
+        case let .reportSignalLoss(since):
+            log("Signal loss: no data since \(Self.time(since))")
+            changed()
+        case let .recreateDriver(attempt):
+            state.counters.driverRecreations += 1
+            restartBridge(reason: "No data for \(Int(supervisor.policy.recreateAfter / 60)) min, recovery attempt \(attempt)")
+        }
+    }
+
+    public func shutdown() {
+        bridge?.stop()
+        bridge = nil
+    }
+
+    // MARK: - events
+
+    func handle(_ event: DriverEvent) {
+        let date = now()
+        switch event {
+        case let .readings(readings):
+            let result = gate.evaluate(readings, now: date) { [state] in state.session.lifecycle(at: $0) }
+            state.lastDeliveredDate = gate.lastDeliveredDate
+            state.counters.accepted += result.accepted.count
+            for (_, reason) in result.rejected { state.counters.rejected[reason.rawValue, default: 0] += 1 }
+            if !result.rejected.isEmpty {
+                let reasons = Dictionary(grouping: result.rejected.map(\.1.rawValue), by: { $0 }).map { "\($0.key)×\($0.value.count)" }.sorted()
+                log("Withheld \(result.rejected.count) reading(s): \(reasons.joined(separator: ", "))")
+            }
+            for gap in result.gaps {
+                state.counters.gaps += 1
+                state.lastGap = gap.to
+                log("Missed readings: \(Int(gap.duration / 60)) min gap ending \(Self.time(gap.to))")
+            }
+            if let newest = result.accepted.last {
+                state.latest = .init(date: newest.date, mgdl: newest.mgdl, ratePerMinute: newest.ratePerMinute)
+                supervisor.noteReading(at: newest.date)
+                if state.session.observedState == .unknown || state.session.observedState == .warmingUp {
+                    state.session.observedState = .active
+                }
+                state.session.observedAt = date
+                onGlucose?(result.accepted)
+            }
+        case let .sensorStart(start, confirmed):
+            guard start <= date.addingTimeInterval(300) else { log("Ignored a sensor start in the future"); break }
+            if state.session.sensorStart != start || (confirmed && !state.session.sensorStartConfirmed) {
+                log("Sensor start \(Self.time(start))\(confirmed ? " (confirmed by sensor)" : " (reported)")")
+            }
+            state.session.sensorStart = start
+            state.session.sensorStartConfirmed = state.session.sensorStartConfirmed || confirmed
+            state.session.observedAt = date
+            let inWarmup = date < start.addingTimeInterval(state.session.warmup)
+            if state.session.observedState != .ended, state.session.observedState != .expired {
+                state.session.observedState = inWarmup ? .warmingUp : .active
+            }
+            if var command = state.session.lastCommand, command.kind == .activate, command.isOpen, start >= command.requestedAt.addingTimeInterval(-120) {
+                command.confirm(at: date, detail: "Sensor reports a session start")
+                state.session.lastCommand = command
+                log("Activation confirmed by sensor status")
+            }
+        case let .lifetime(lifetime):
+            guard lifetime > 0 else { break }
+            // AiDex reports its own factory wear days. For Ottai/GS1 a longer value can only come
+            // from an earlier xDrip+ override, so Trio++ keeps the rated lifetime as the limit.
+            let rated = model.capabilities.ratedLifetime
+            state.session.reportedLifetime = model == .aidex ? lifetime : min(lifetime, rated)
+        case let .warmup(warmup):
+            state.session.reportedWarmup = warmup
+        case let .batteryPercent(percent):
+            state.batteryPercent = percent
+        case let .sensorState(observed):
+            if observed != .unknown || state.session.observedState == .notActivated {
+                state.session.observedState = observed
+                state.session.observedAt = date
+                log("Sensor state: \(observed.rawValue)")
+            }
+        case let .connection(connection):
+            if connection == .connected, state.connection != .connected {
+                state.counters.reconnects += 1
+                supervisor.noteConnected(at: date)
+            }
+            if state.connection != connection { log("Connection: \(connection.rawValue)") }
+            state.connection = connection
+        case let .bluetoothIdentifier(id):
+            state.session.bluetoothIdentifier = id
+        case let .firmware(firmware):
+            state.session.firmware = firmware
+        case let .driverMessage(message):
+            log(message)
+        }
+        changed()
+    }
+
+    // MARK: - private
+
+    @discardableResult
+    private func startBridge(reason: String) -> DriverStartError? {
+        guard bridge == nil else { return nil }
+        let bridge = makeBridge(model, state.identity, state.gs1StartAuthorized)
+        bridge.onEvent = { [weak self] in self?.handle($0) }
+        do {
+            try bridge.start(bluetoothIdentifier: state.session.bluetoothIdentifier)
+        } catch let error as DriverStartError {
+            log("Cannot start: \(error)")
+            changed()
+            return error
+        } catch {
+            return .unavailable("\(error)")
+        }
+        self.bridge = bridge
+        log("Driver started (\(reason))")
+        changed()
+        return nil
+    }
+
+    private func restartBridge(reason: String) {
+        bridge?.stop()
+        bridge = nil
+        guard !state.userDisconnected else { return }
+        startBridge(reason: reason)
+    }
+
+    func log(_ text: String) {
+        diagnostics.append(DiagnosticLine(date: now(), text: text))
+        if diagnostics.count > maximumDiagnostics { diagnostics.removeFirst(diagnostics.count - maximumDiagnostics) }
+    }
+
+    private func changed() { onStateChange?(state) }
+
+    static func time(_ date: Date) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.string(from: date)
+    }
+}

@@ -78,7 +78,7 @@ public enum ObservedSensorState: String, Codable, Sendable {
     case ended
 }
 
-public enum ConnectionState: String, Codable, Sendable {
+public enum SensorConnectionState: String, Codable, Sendable {
     case idle, scanning, connecting, connected, disconnected, bluetoothUnavailable
 }
 
