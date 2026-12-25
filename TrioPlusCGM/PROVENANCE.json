@@ -1,0 +1,243 @@
+{
+  "repository": "https://github.com/d3xr/xdrip-plus",
+  "branch": "custom-build",
+  "commit": "be10b6a1719d5006fe05dd70487a89165ae44aa7",
+  "upstream": {
+    "repository": "https://github.com/JohanDegraeve/xdripswift",
+    "commit": "f7447f1c70a194cee1c9c8eea96ebbadf62027b8",
+    "version": "7.2.1 (4235)"
+  },
+  "license": "GPL-3.0 (xDrip4iOS LICENSE); Ottai/GS1 ports state GPL-3.0-or-later (JugglucoNG)",
+  "files": [
+    {
+      "path": "Aidex/AidexProtocol/AESCFB.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/AESCFB.swift",
+      "sha256": "ede2ae0629efee7f3ac826d65f7c51008a0a41e6d159dc92e4550c4050ce505f"
+    },
+    {
+      "path": "Aidex/AidexProtocol/AidexCommandBuilder.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/AidexCommandBuilder.swift",
+      "sha256": "f8f62e6f05f282c4c3bffbadc6ef229082dfbe18ffc7d52bff5352d50d9dc0b1"
+    },
+    {
+      "path": "Aidex/AidexProtocol/AidexConstants.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/AidexConstants.swift",
+      "sha256": "c9bfbf08373e4e75866d9390d3c0e5c7f136d6fcac72283ae3a33b6e4f1e3d76"
+    },
+    {
+      "path": "Aidex/AidexProtocol/AidexKeyExchange.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/AidexKeyExchange.swift",
+      "sha256": "cdb4bb184981525d1726b6520a353edbfcabbbd41ae6a4604bea0d379a4ff61f"
+    },
+    {
+      "path": "Aidex/AidexProtocol/AidexParser.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/AidexParser.swift",
+      "sha256": "f16765de9f7ffb92dfcc32c6ba2fa2eacb72c1b57fe4d386a782d53f7e1f2ee6"
+    },
+    {
+      "path": "Aidex/AidexProtocol/AidexSensor.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/AidexSensor.swift",
+      "sha256": "9e22274a138e12d1cc5135eafc64fd3e40d9d3a2772a966a9f8d6f0266afe91b"
+    },
+    {
+      "path": "Aidex/AidexProtocol/AidexSensorDelegates.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/AidexSensorDelegates.swift",
+      "sha256": "6fa426edd5bad6188b2de555561e2434d48906612aeb984cd8b0d7fb4df2912d"
+    },
+    {
+      "path": "Aidex/AidexProtocol/CRC16.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/CRC16.swift",
+      "sha256": "d4782b1e0d394fbbe8be4df3845e19eb78b7bdabce2095fcf4cf85050aac0d27"
+    },
+    {
+      "path": "Aidex/AidexProtocol/CRC8.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/CRC8.swift",
+      "sha256": "769ea36f9e9e64efa295c04c76cfe4a43e115599324e44667d885f54fb2ce047"
+    },
+    {
+      "path": "Aidex/AidexProtocol/DataTypes.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/DataTypes.swift",
+      "sha256": "b37821884d4102779183c3c2d6ee2cd0b075e9c9770da50cbda0559f15176cb7"
+    },
+    {
+      "path": "Aidex/AidexProtocol/SerialCrypto.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexProtocol/SerialCrypto.swift",
+      "sha256": "cd3c07c097ae075fa2ea2e196271b3019e15ee0abe365f47d4a45321494dc4a3"
+    },
+    {
+      "path": "Aidex/AidexReadingPolicy.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/AidexReadingPolicy.swift",
+      "sha256": "7094fe377490b3d0d5f6cbf045d5cbdaec51b9505012cd0f5b05d9ff87d40e37"
+    },
+    {
+      "path": "Aidex/CGMAidexTransmitter.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/CGMAidexTransmitter.swift",
+      "sha256": "4085b2c3d3f4ec769e2dfdc77686813605b63596a6cecd107ccb871f8f4b88d6"
+    },
+    {
+      "path": "Aidex/CGMAidexTransmitterDelegate.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Aidex/CGMAidexTransmitterDelegate.swift",
+      "sha256": "bc3afc1d6d8c0e11d9d3eb796f4def7044773e5a23e21391ce2452b9db5c39c9"
+    },
+    {
+      "path": "Generic/BluetoothTransmitter.swift",
+      "source": "xDrip/BluetoothTransmitter/Generic/BluetoothTransmitter.swift",
+      "sha256": "ec148c1d65fe180e8fee300b86be385e16f6e5e82cd0d25aac10e197d1f7dc52"
+    },
+    {
+      "path": "Generic/BluetoothTransmitterDelegate.swift",
+      "source": "xDrip/BluetoothTransmitter/Generic/BluetoothTransmitterDelegate.swift",
+      "sha256": "633d38b56b28b0c5933b459a0b154e9015fb94e106e0f34a9b953dc84b6cd8a6"
+    },
+    {
+      "path": "Generic/CGMSensorType.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Generic/CGMSensorType.swift",
+      "sha256": "298749bb255f9466aabe9b3d3a29e5b9d7248e1bcf60746a6e1d7af9a2db15d6"
+    },
+    {
+      "path": "Generic/CGMTransmitter.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Generic/CGMTransmitter.swift",
+      "sha256": "dec15dd6ed1703d52cbe1203845195c30bcfc27890074b1af29576949c9d8bf9"
+    },
+    {
+      "path": "Generic/CGMTransmitterDelegate.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Generic/CGMTransmitterDelegate.swift",
+      "sha256": "9f5bf237a0bfd9c1f41da8133a7df8f478c48bdd5be19a9966c3a0406617ad5b"
+    },
+    {
+      "path": "Generic/GlucoseData.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Generic/GlucoseData.swift",
+      "sha256": "8dd9c8caa267eb4820b55db0cecd4e187e8520dcf9fe5330fce17d5829145330"
+    },
+    {
+      "path": "Generic/TransmitterBatteryInfo.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Generic/TransmitterBatteryInfo.swift",
+      "sha256": "49bd3f3860554a2a7c7007a93d78177c52dac21a254dbbb0bdd71071190606a6"
+    },
+    {
+      "path": "Ottai/CGMOttaiTransmitter.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/CGMOttaiTransmitter.swift",
+      "sha256": "74d7c6577fc6b85bdafc9458ee9bc7504b1673cecac84fbc5c46b5e4aecab45f"
+    },
+    {
+      "path": "Ottai/Core/OttaiAccountSensors.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiAccountSensors.swift",
+      "sha256": "841db053f8ebbdf8d8cb59c79e2f5abd4a5df45d7482880b3470ad7244db93e7"
+    },
+    {
+      "path": "Ottai/Core/OttaiBleAuth.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiBleAuth.swift",
+      "sha256": "786dd9714281a8c597a34c598ea490b357572ec8e589416b3aacb0b5bc24676e"
+    },
+    {
+      "path": "Ottai/Core/OttaiCloudClient.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiCloudClient.swift",
+      "sha256": "bd15e11ec9acb3344d412003a0d186db4a8f6348d3f9f5097f45194a668341be"
+    },
+    {
+      "path": "Ottai/Core/OttaiCloudUploader.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiCloudUploader.swift",
+      "sha256": "883eede4368e172c26813d16d9efb342627e006a879e1dbc62dfe55a44c4af42"
+    },
+    {
+      "path": "Ottai/Core/OttaiConstants.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiConstants.swift",
+      "sha256": "baa347d31bb7ffde83732c4bd66aba88132c8b02a6b5cd07a08e95d490cd0660"
+    },
+    {
+      "path": "Ottai/Core/OttaiCrypto.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiCrypto.swift",
+      "sha256": "f78f553690b8989f89f6f6df2254c11342a05b47d4d59415f761d71bd8a44534"
+    },
+    {
+      "path": "Ottai/Core/OttaiFormula.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiFormula.swift",
+      "sha256": "f341e61e29907d9ce39c549502c8cf7c4b4ef90d1f9611103c27580d1541b70c"
+    },
+    {
+      "path": "Ottai/Core/OttaiGlobalContract.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiGlobalContract.swift",
+      "sha256": "634df8df6469f44a5324535004b23f73a61450af24638d028cf39d472cf09308"
+    },
+    {
+      "path": "Ottai/Core/OttaiLoginFlow.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiLoginFlow.swift",
+      "sha256": "c97665bfa41c5ede40be8136e43c12fdef15af02dd063db57e5553aad9d75d8c"
+    },
+    {
+      "path": "Ottai/Core/OttaiMethodDefaults.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiMethodDefaults.swift",
+      "sha256": "284166b3bfb6e4ff2ef60af772a9248f65483ed56534d519c6918af80d0bd00a"
+    },
+    {
+      "path": "Ottai/Core/OttaiNFCWake.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiNFCWake.swift",
+      "sha256": "b4ac76d28631b06d800c0289e42352189be6710a97132fb27d9bc46cf4fc2504"
+    },
+    {
+      "path": "Ottai/Core/OttaiNetSecurity.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiNetSecurity.swift",
+      "sha256": "8eca900a97594b12b14316d842f6cbc9f1e3320342b8193c9d8af61f49800e4c"
+    },
+    {
+      "path": "Ottai/Core/OttaiOutputFilter.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiOutputFilter.swift",
+      "sha256": "db54795e9356605f87a6f8dba50aa405057a176940a5ac263a1760b53787e19a"
+    },
+    {
+      "path": "Ottai/Core/OttaiParser.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiParser.swift",
+      "sha256": "cb0f680cd34d11bcaf4618e6b3d4fc9cf21e770db04cc04b7c88264560715192"
+    },
+    {
+      "path": "Ottai/Core/OttaiPhoneNumber.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiPhoneNumber.swift",
+      "sha256": "bd138ba0f03c2ddf90f5ddf49c36704742883dcd2d673e3b083a67e2a7a194d1"
+    },
+    {
+      "path": "Ottai/Core/OttaiRegionalTransport.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiRegionalTransport.swift",
+      "sha256": "09dcc68339d791b8de14ffbc57b9cd54d431e57f8631b0ad0f0c5a50bbb40239"
+    },
+    {
+      "path": "Ottai/Core/OttaiRegistry.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiRegistry.swift",
+      "sha256": "4b93c3ef58e5d0927754e6afac4731b86dae4a245abacd51d8d2c77de07f3863"
+    },
+    {
+      "path": "Ottai/Core/OttaiSecureHTTP.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiSecureHTTP.swift",
+      "sha256": "64ac2d2d7ea55b0d0d0d82f60fd0e623374412a3f8cdf4338d2a4568cf46034e"
+    },
+    {
+      "path": "Ottai/Core/OttaiSyaiClient.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiSyaiClient.swift",
+      "sha256": "e684f54a9ca707105b5b609711e6bdcf9124225799e86476e6519ec06a276a48"
+    },
+    {
+      "path": "Ottai/Core/OttaiV3BootstrapPolicy.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiV3BootstrapPolicy.swift",
+      "sha256": "b41b044348e3878f4872ff94efb9832da864263e6ed8f17aa6a46051f667db26"
+    },
+    {
+      "path": "Sibionics/CGMSibionicsTransmitter.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Sibionics/CGMSibionicsTransmitter.swift",
+      "sha256": "8d972aa3f6704061a1bb9208ac8b766a103640929387ad3d7d8c7d9a104175a4"
+    },
+    {
+      "path": "Sibionics/GS1PeripheralScanner.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Sibionics/GS1PeripheralScanner.swift",
+      "sha256": "5cb6ca08aa6759bb2a5c011048e4358403f9fbc1e2a6966066953637e4ec87b0"
+    },
+    {
+      "path": "Sibionics/GS1Protocol.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Sibionics/GS1Protocol.swift",
+      "sha256": "bd5436b9737d2421bdd82a24fbfecba4ed3de70a53a52daa086f05de849d4149"
+    },
+    {
+      "path": "Sibionics/GS1Session.swift",
+      "source": "xDrip/BluetoothTransmitter/CGM/Sibionics/GS1Session.swift",
+      "sha256": "c982345edc38336e03fbf761682719e0fbc89daf83d5f51ca11a0091bce3b8ce"
+    }
+  ]
+}
