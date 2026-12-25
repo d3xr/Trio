@@ -1905,7 +1905,10 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
             return nil
         }
         // xDrip only: the same reading also goes to the Syai cloud (if turned on)
-        cloudUploader.enqueue(reading: r, mmol: Double(mmol), sampleMs: sampleMs, receivedAtMs: receivedAtMs, live: live)
+        // Trio++: glucose stays on the phone.
+        if TrioPlusDriverPolicy.allowsManufacturerCloudUpload {
+            cloudUploader.enqueue(reading: r, mmol: Double(mmol), sampleMs: sampleMs, receivedAtMs: receivedAtMs, live: live)
+        }
         return (r.record.dataNo, GlucoseData(timeStamp: Date(timeIntervalSince1970: Double(sampleMs) / 1000.0), glucoseLevelRaw: mgdl))
     }
 
@@ -2329,6 +2332,10 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
     /// Explicit user action only. A remaining durable intent is reconciled using reads;
     /// reconnect, restart and app upgrade never submit a second write.
     func extendActiveSensorLifetime() {
+        // Trio++: an active sensor's lifetime is never rewritten.
+        guard TrioPlusDriverPolicy.allowsLifetimeOverride else {
+            OttaiRegistry.saveLifetimeStatus(sensorId, TrioPlusDriverPolicy.lifetimeOverrideRefusal); return
+        }
         workQueue.async { [weak self] in self?.beginActiveLifetimeOperation() }
     }
 

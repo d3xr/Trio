@@ -72,7 +72,9 @@
     {
       "path": "Aidex/CGMAidexTransmitter.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Aidex/CGMAidexTransmitter.swift",
-      "sha256": "4085b2c3d3f4ec769e2dfdc77686813605b63596a6cecd107ccb871f8f4b88d6"
+      "sha256": "4085b2c3d3f4ec769e2dfdc77686813605b63596a6cecd107ccb871f8f4b88d6",
+      "patched": "CLEAR_STORAGE/DELETE_BOND commands disabled (TrioPlusDriverPolicy)",
+      "currentSha256": "9b68bbfc06adf73a1476bd14282abf397fda464a792e46d7a6aca1dae9e9b96e"
     },
     {
       "path": "Aidex/CGMAidexTransmitterDelegate.swift",
@@ -82,7 +84,9 @@
     {
       "path": "Generic/BluetoothTransmitter.swift",
       "source": "xDrip/BluetoothTransmitter/Generic/BluetoothTransmitter.swift",
-      "sha256": "ec148c1d65fe180e8fee300b86be385e16f6e5e82cd0d25aac10e197d1f7dc52"
+      "sha256": "ec148c1d65fe180e8fee300b86be385e16f6e5e82cd0d25aac10e197d1f7dc52",
+      "patched": "@objc removed from prepareForRelease (no selector use; Linux build)",
+      "currentSha256": "f9f80a90ef58c4121d850a9f85e359cb32df97c2765285a386f4655dafddb1a4"
     },
     {
       "path": "Generic/BluetoothTransmitterDelegate.swift",
@@ -90,14 +94,14 @@
       "sha256": "633d38b56b28b0c5933b459a0b154e9015fb94e106e0f34a9b953dc84b6cd8a6"
     },
     {
-      "path": "Generic/CGMSensorType.swift",
-      "source": "xDrip/BluetoothTransmitter/CGM/Generic/CGMSensorType.swift",
-      "sha256": "298749bb255f9466aabe9b3d3a29e5b9d7248e1bcf60746a6e1d7af9a2db15d6"
+      "path": "Generic/CBManagerState.swift",
+      "source": "xDrip/Extensions/CBManagerState.swift",
+      "sha256": "78f2a4a0b8089c40cae6d5e3434e32ed5837fe0eef0f2d5388548b247b380825"
     },
     {
-      "path": "Generic/CGMTransmitter.swift",
-      "source": "xDrip/BluetoothTransmitter/CGM/Generic/CGMTransmitter.swift",
-      "sha256": "dec15dd6ed1703d52cbe1203845195c30bcfc27890074b1af29576949c9d8bf9"
+      "path": "Generic/CBPeripheralState.swift",
+      "source": "xDrip/Extensions/CBPeripheralState.swift",
+      "sha256": "c0c84aaae7e728eb01cabf28053c57995ea601a0fb4971ff6e9872c4ab32d05f"
     },
     {
       "path": "Generic/CGMTransmitterDelegate.swift",
@@ -105,19 +109,21 @@
       "sha256": "9f5bf237a0bfd9c1f41da8133a7df8f478c48bdd5be19a9966c3a0406617ad5b"
     },
     {
+      "path": "Generic/ConstantsAidex.swift",
+      "source": "xDrip/Constants/ConstantsAidex.swift",
+      "sha256": "af26df856192d5fd859b3abee32508fd2786bfcd4eff66bb748d8f1a55e1bd70"
+    },
+    {
       "path": "Generic/GlucoseData.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Generic/GlucoseData.swift",
       "sha256": "8dd9c8caa267eb4820b55db0cecd4e187e8520dcf9fe5330fce17d5829145330"
     },
     {
-      "path": "Generic/TransmitterBatteryInfo.swift",
-      "source": "xDrip/BluetoothTransmitter/CGM/Generic/TransmitterBatteryInfo.swift",
-      "sha256": "49bd3f3860554a2a7c7007a93d78177c52dac21a254dbbb0bdd71071190606a6"
-    },
-    {
       "path": "Ottai/CGMOttaiTransmitter.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Ottai/CGMOttaiTransmitter.swift",
-      "sha256": "74d7c6577fc6b85bdafc9458ee9bc7504b1673cecac84fbc5c46b5e4aecab45f"
+      "sha256": "74d7c6577fc6b85bdafc9458ee9bc7504b1673cecac84fbc5c46b5e4aecab45f",
+      "patched": "active-sensor lifetime rewrite refused; manufacturer cloud upload disabled (TrioPlusDriverPolicy)",
+      "currentSha256": "29922a699ba1bd03cf19ed0d3e10aee58a01b16f0b33f4998a9caea035d083ae"
     },
     {
       "path": "Ottai/Core/OttaiAccountSensors.swift",
@@ -142,7 +148,9 @@
     {
       "path": "Ottai/Core/OttaiConstants.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiConstants.swift",
-      "sha256": "baa347d31bb7ffde83732c4bd66aba88132c8b02a6b5cd07a08e95d490cd0660"
+      "sha256": "baa347d31bb7ffde83732c4bd66aba88132c8b02a6b5cd07a08e95d490cd0660",
+      "patched": "activation requests only the manufacturer-rated lifetime (TrioPlusDriverPolicy)",
+      "currentSha256": "e976ca25d27c44c33caff12dbd7412815da12b8e17791a1c70550ad74cab86bf"
     },
     {
       "path": "Ottai/Core/OttaiCrypto.swift",
@@ -237,7 +245,23 @@
     {
       "path": "Sibionics/GS1Session.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Sibionics/GS1Session.swift",
-      "sha256": "c982345edc38336e03fbf761682719e0fbc89daf83d5f51ca11a0091bce3b8ce"
+      "sha256": "c982345edc38336e03fbf761682719e0fbc89daf83d5f51ca11a0091bce3b8ce",
+      "patched": "GS1Native import made optional; extended (post-14-day) publication disabled by TrioPlusDriverPolicy",
+      "currentSha256": "c94917c4d53a707d6821699ea444709d0e1d027f993a3b9775f8ec4531850397"
+    }
+  ],
+  "removed": [
+    {
+      "path": "Generic/CGMSensorType.swift",
+      "reason": "not used by Trio++"
+    },
+    {
+      "path": "Generic/CGMTransmitter.swift",
+      "reason": "replaced by Compat/XDripCompat.swift (trimmed to the three imported families)"
+    },
+    {
+      "path": "Generic/TransmitterBatteryInfo.swift",
+      "reason": "replaced by Compat/XDripCompat.swift (UI text removed)"
     }
   ]
 }

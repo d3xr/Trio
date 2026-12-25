@@ -291,7 +291,7 @@ class BluetoothTransmitter: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     /// Hook for subclasses to clear Core Bluetooth delegates and connection-owned state before ARC
     /// release. Cleanup is queued with the callbacks it protects. Callers must never wait for the
     /// Bluetooth queue from main because a callback may itself be completing main-thread work.
-    @objc func prepareForRelease() {
+    func prepareForRelease() {
         runOnCentralQueue {
             self.centralManager?.delegate = nil
             self.peripheral?.delegate = nil
