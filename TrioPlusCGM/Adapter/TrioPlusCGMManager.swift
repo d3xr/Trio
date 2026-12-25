@@ -76,9 +76,9 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
 
     private func wire() {
         XDripTraceSink.handler = { line in
-            // Driver traces stay on device: only errors reach Trio's local device log.
+            // Driver traces stay on device: only errors reach Trio's local device log, without identifiers.
             guard line.level == .error || line.level == .fault else { return }
-            NSLog("[TrioPlusCGM] %@ %@", line.category, line.message)
+            NSLog("[TrioPlusCGM] %@ %@", line.category, PrivacyRedaction.redact(line.message))
         }
         controller.onGlucose = { [weak self] readings in self?.deliver(readings) }
         controller.onStateChange = { [weak self] _ in self?.refreshSnapshot(); self?.stateDidChange() }

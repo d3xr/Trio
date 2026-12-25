@@ -242,3 +242,14 @@ final class ConnectionSupervisorTests: XCTestCase {
         XCTAssertLessThanOrEqual(s.nextRecreateAllowedAt!.timeIntervalSince(now), 15 * 60)
     }
 }
+
+final class PrivacyRedactionTests: XCTestCase {
+    func testIdentifiersAreRemovedAndOrdinaryTextKept() {
+        let text = "Sensor AABBCCDDEEFF on E9F7A234-6366-4FB4-ACB8-DF3B092D6E72 mac 11:22:33:44:55:66 code GEPD802J serial LT2309GEPD key 00112233445566778899aabbccddeeff"
+        let redacted = PrivacyRedaction.redact(text)
+        for secret in ["AABBCCDDEEFF", "E9F7A234", "11:22:33", "GEPD802J", "LT2309GEPD", "0011223344"] {
+            XCTAssertFalse(redacted.contains(secret), "\(secret) in \(redacted)")
+        }
+        XCTAssertEqual(PrivacyRedaction.redact("Write failed after 10 s, status 3, 15 days"), "Write failed after 10 s, status 3, 15 days")
+    }
+}
