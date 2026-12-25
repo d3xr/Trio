@@ -70,7 +70,9 @@ internal enum TherapyScheduleValueRetention {
             guard let source = rows.first(where: { $0.id == row.id }),
                   (setting.min ... setting.max).contains(source.value),
                   source.value == Decimal(NSDecimalNumber(decimal: source.value).intValue),
-                  source.value.asUnit(units) == row.value.asUnit(units) else { return row }
+                  source.value.asUnit(units) == row.value.asUnit(units)
+                  || (units == .mmolL && abs(source.value - row.value) == 1 && row.value > source.value)
+            else { return row }
             var exact = row
             exact.value = source.value
             return exact
