@@ -19,6 +19,7 @@ extension Onboarding {
         @ObservationIgnored @Injected() var notificationsManager: UserNotificationsManager!
         @ObservationIgnored @Injected() var bluetoothManager: BluetoothStateManager!
         @ObservationIgnored @Injected() var apsManager: APSManager!
+        @ObservationIgnored @Injected() var therapyProfileManager: TherapyProfileManager!
 
         private let settingsProvider = PickerSettingsProvider.shared
 
@@ -49,7 +50,7 @@ extension Onboarding {
 
                 // Expect exactly 2 entries: "logs" and the preferences file
                 guard contents.count == 2 else {
-                    debug(.default, "Trio install is not fresh; returning user.")
+                    debug(.settings, "Existing install")
                     return false
                 }
 
@@ -58,12 +59,12 @@ extension Onboarding {
                 let actualSet = Set(contents)
 
                 let isFreshInstall = expectedSet == actualSet
-                debug(.default, "Trio install is fresh; new user.")
+                debug(.settings, isFreshInstall ? "Fresh install" : "Existing install")
 
                 return isFreshInstall
 
             } catch {
-                debug(.default, "Cannot determine Initial Build State. Failed to read documents directory: \(error)")
+                warning(.settings, "Reading documents directory to detect a fresh install failed", error: error)
                 return false
             }
         }
@@ -80,6 +81,11 @@ extension Onboarding {
         var isConnectedToNS: Bool = false
         var nightscoutImportError: NightscoutImportError?
         var nightscoutImportStatus: ImportStatus = .none
+        /// The profiles of the imported Nightscout profile document, stored when onboarding completes.
+        @ObservationIgnored var importedTherapyProfiles: NightscoutProfileImport?
+        var skippedImportedProfiles: [NightscoutProfileImport.Skipped] = []
+        /// Moves on from the import step once the skipped profiles are acknowledged.
+        @ObservationIgnored var continueAfterImport: (() -> Void)?
         var isUploadEnabled: Bool = true
         var uploadGlucose: Bool = true
         var uploadCGMSensorStates: Bool = true
@@ -105,11 +111,10 @@ extension Onboarding {
 
         // MARK: - Carb Ratio
 
-        let carbRatioPickerSetting = PickerSetting(value: 30, step: 0.1, min: 1, max: 50, type: .gram)
         var carbRatioItems: [CarbRatioEditor.Item] = []
         var initialCarbRatioItems: [CarbRatioEditor.Item] = []
         var carbRatioTimeValues: [TimeInterval] { sharedTimeValues }
-        var carbRatioRateValues: [Decimal] { settingsProvider.generatePickerValues(from: carbRatioPickerSetting, units: units) }
+        var carbRatioRateValues: [Decimal] { TherapyProfileLimits.carbRatio.values }
 
         // MARK: - Basal Profile
 
@@ -132,7 +137,7 @@ extension Onboarding {
 
         // MARK: - Insulin Sensitivity Factor (ISF)
 
-        var sensitivityPickerSetting = PickerSetting(value: 200, step: 1, min: 9, max: 540, type: .glucose)
+        var sensitivityPickerSetting = TherapyProfileLimits.sensitivity.glucosePickerSetting(value: 200)
         private(set) var isfItems: [ISFEditor.Item] = []
         private var isfValues: [TherapySettingItem] = []
         var isfTimeValues: [TimeInterval] { sharedTimeValues }
@@ -140,7 +145,7 @@ extension Onboarding {
 
         // MARK: - Glucose Targets
 
-        let letTargetPickerSetting = PickerSetting(value: 110, step: 1, min: 72, max: 180, type: .glucose)
+        let letTargetPickerSetting = TherapyProfileLimits.target.glucosePickerSetting(value: 110)
         private(set) var targetItems: [TargetsEditor.Item] = []
         private var targetValues: [TherapySettingItem] = []
         var targetTimeValues: [TimeInterval] { sharedTimeValues }
@@ -638,6 +643,23 @@ extension Onboarding {
             saveBasalProfile()
             saveCarbRatios()
             saveISFValues()
+            saveImportedTherapyProfiles()
+        }
+
+        /// Stores the profiles imported from Nightscout. The active one holds the therapy settings saved above.
+        func saveImportedTherapyProfiles() {
+            guard nightscoutImportOption == .useImport, let imported = importedTherapyProfiles else { return }
+            Task {
+                do {
+                    try await therapyProfileManager.replaceProfiles(
+                        imported.profiles,
+                        activeProfileName: imported.activeProfileName,
+                        scheduledSwitches: imported.scheduledSwitches
+                    )
+                } catch {
+                    warning(.settings, "Storing the therapy profiles imported from Nightscout failed", error: error)
+                }
+            }
         }
 
         /// Applies the selected glucose units to the app's settings.

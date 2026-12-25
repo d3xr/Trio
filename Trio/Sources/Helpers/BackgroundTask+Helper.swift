@@ -61,21 +61,21 @@ enum BackgroundTaskTracker {
             tokens.removeValue(forKey: expiredID)
             registryLock.unlock()
             end(expiredID)
-            debug(.default, "Background task '\(name)' ended in expiration handler.")
+            debug(.lifecycle, "Background task '\(name)' ended in expiration handler.")
         }
         guard taskID != .invalid else {
-            debug(.default, "Background task '\(name)' started with ID: \(taskID)")
+            debug(.lifecycle, "Background task '\(name)' started with ID: \(taskID)")
             return .invalid
         }
         if token.attach(taskID) {
             end(taskID)
-            debug(.default, "Background task '\(name)' ended in synchronous expiration handler.")
+            debug(.lifecycle, "Background task '\(name)' ended in synchronous expiration handler.")
             return taskID
         }
         registryLock.lock()
         tokens[taskID] = token
         registryLock.unlock()
-        debug(.default, "Background task '\(name)' started with ID: \(taskID)")
+        debug(.lifecycle, "Background task '\(name)' started with ID: \(taskID)")
         return taskID
     }
 
@@ -86,18 +86,18 @@ enum BackgroundTaskTracker {
         end: (UIBackgroundTaskIdentifier) -> Void = { UIApplication.shared.endBackgroundTask($0) }
     ) -> Bool {
         guard taskID != .invalid else {
-            debug(.default, "Background task '\(taskName)' was already invalid or ended.")
+            debug(.lifecycle, "Background task '\(taskName)' was already invalid or ended.")
             return false
         }
         registryLock.lock()
         let token = tokens.removeValue(forKey: taskID)
         registryLock.unlock()
         guard let token, token.claimCallerEnd() else {
-            debug(.default, "Background task '\(taskName)' was already ended.")
+            debug(.lifecycle, "Background task '\(taskName)' was already ended.")
             return false
         }
         end(taskID)
-        debug(.default, "Background task '\(taskName)' ended successfully.")
+        debug(.lifecycle, "Background task '\(taskName)' ended successfully.")
         return true
     }
 }

@@ -11,6 +11,12 @@ private struct TempBasalChartSignature: Equatable {
     let isScheduled: Bool
 }
 
+private struct SuspensionSignature: Equatable {
+    let id: NSManagedObjectID
+    let timestamp: Date?
+    let type: String?
+}
+
 struct BasalProfile: Hashable {
     let amount: Double
     var isOverwritten: Bool
@@ -22,6 +28,13 @@ struct BasalProfile: Hashable {
         self.startDate = startDate
         self.endDate = endDate
     }
+}
+
+struct PreparedTempBasal: Equatable {
+    let start: Date
+    let end: Date
+    let rate: Double
+    let isScheduled: Bool
 }
 
 extension MainChartCanvas {
@@ -37,11 +50,17 @@ extension MainChartCanvas {
         }
     }
 
+    private var suspensionSignatures: [SuspensionSignature] {
+        state.suspendAndResumeEvents.map {
+            SuspensionSignature(id: $0.objectID, timestamp: $0.timestamp, type: $0.type)
+        }
+    }
+
     var basalChart: some View {
         // Use the full series for the scale, even when the peak is outside the visible window.
         let bars = preparedTempBasals
         let profiles = basalProfiles
-        let top = basalDomainMax(bars, profiles)
+        let top = basalDomainMax
         return VStack {
             Chart {
                 drawCurrentTimeMarker()
@@ -50,6 +69,13 @@ extension MainChartCanvas {
                 drawSuspensions(profiles, top: top)
             }.onChange(of: tempBasalSignatures) {
                 calculateBasals()
+                calculateTempBasals()
+            }
+            .onChange(of: state.basalProfile) {
+                calculateBasals()
+                calculateTempBasals()
+            }
+            .onChange(of: suspensionSignatures) {
                 calculateTempBasals()
             }
             .onChange(of: state.maxBasal) {
@@ -67,12 +93,17 @@ extension MainChartCanvas {
     /// (drawn at `basalDomainMax - rate`), so the tallest rate spans the full strip height —
     /// matching the old rendering, which achieved the same look by rotating and mirroring
     /// the plot content.
-    private typealias BasalBar = (start: Date, end: Date, rate: Double, isScheduled: Bool)
+    @MainActor func recomputeBasalDomainMax() {
+        let tempMax = preparedTempBasals.lazy.map(\.rate).max() ?? 0
+        let profileMax = basalProfiles.lazy.map(\.amount).max() ?? 0
+        basalDomainMax = max(tempMax, profileMax, 0.1)
+    }
+    private typealias BasalBar = PreparedTempBasal
 
-    private func basalDomainMax(_ bars: [BasalBar], _ profiles: [BasalProfile]) -> Double {
-        let tempMax = bars.map(\.rate).max() ?? 0
-        let profileMax = profiles.map(\.amount).max() ?? 0
-        return max(tempMax, profileMax, 0.1)
+    /// To be used instead of "now" for basal calculations so we can skip
+    /// redundant updates happening within the same second.
+    static func secondAnchoredNow() -> Date {
+        Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
     }
 }
 
@@ -129,7 +160,9 @@ extension MainChartCanvas {
 
     /// Suspend→resume intervals resolved once, so the mark loop does no per-mark lookups.
     private func suspensionIntervals(_ profiles: [BasalProfile], top: Double) -> [(start: Date, end: Date, height: Double)] {
-        let suspensions = state.suspendAndResumeEvents
+        let suspensions = state.suspendAndResumeEvents.sorted {
+            ($0.timestamp ?? .distantPast) < ($1.timestamp ?? .distantPast)
+        }
         let now = Date()
         var intervals = [(start: Date, end: Date, height: Double)]()
 
@@ -143,7 +176,7 @@ extension MainChartCanvas {
                 })?.timestamp ?? now,
                 now
             )
-            let basalProfileDuringSuspension = profiles.first(where: { $0.startDate <= suspensionStart })
+            let basalProfileDuringSuspension = profiles.last(where: { $0.startDate <= suspensionStart })
             // Clamp to the explicit y-domain: the fallback height of 1 U/hr can exceed
             // `basalDomainMax` when no profile data is available, and unlike the old
             // auto-scaled (flipped) plot, an explicit domain would clip the mark.
@@ -171,8 +204,8 @@ extension MainChartCanvas {
 
 extension MainChartCanvas {
     @MainActor func calculateTempBasals() {
-        let now = Date()
-        let suspensionTimes = state.suspendAndResumeEvents.compactMap(\.timestamp)
+        let now = Self.secondAnchoredNow()
+        let pauses = suspensionIntervals(basalProfiles, top: basalDomainMax)
 
         // Snapshot the managed-object fields once; plain values from here on.
         let events = state.tempBasals.map {
@@ -191,7 +224,7 @@ extension MainChartCanvas {
         // paints what no temp basal covered.
         let deliveryEvents = events.filter { !$0.isScheduled }
 
-        var prepared = [(start: Date, end: Date, rate: Double, isScheduled: Bool)]()
+        var prepared = [PreparedTempBasal]()
         prepared.reserveCapacity(deliveryEvents.count)
 
         for (index, event) in deliveryEvents.enumerated() {
@@ -211,10 +244,17 @@ extension MainChartCanvas {
             // ran its schedule; that span is swept below instead.
             let barEnd = nextStart.map { min(end, $0) } ?? end
 
-            let isInsulinSuspended = suspensionTimes.contains { $0 >= timestamp && $0 <= barEnd }
-            let rate = Double(truncating: event.rate ?? 0) * (isInsulinSuspended ? 0 : 1)
-
-            prepared.append((timestamp, barEnd, rate, false))
+            let rate = Double(truncating: event.rate ?? 0)
+            var cursor = timestamp
+            for pause in pauses where pause.start < barEnd && pause.end > cursor {
+                if pause.start > cursor {
+                    prepared.append(PreparedTempBasal(start: cursor, end: pause.start, rate: rate, isScheduled: false))
+                }
+                let end = min(barEnd, pause.end)
+                prepared.append(PreparedTempBasal(start: max(cursor, pause.start), end: end, rate: 0, isScheduled: false))
+                cursor = end
+            }
+            prepared.append(PreparedTempBasal(start: cursor, end: barEnd, rate: rate, isScheduled: false))
         }
 
         // gaps no event covers ran the pump's schedule; inferred in memory, drawn dimmed
@@ -232,14 +272,25 @@ extension MainChartCanvas {
             return ScheduledBasalInference.TimelineEvent(start: timestamp, kind: isSuspend ? .suspend : .resume)
         }
         for segment in ScheduledBasalInference.segments(events: timeline, profile: state.basalProfile, now: now) {
-            prepared.append((segment.start, segment.end, Double(truncating: segment.rate as NSNumber), true))
+            prepared.append(PreparedTempBasal(
+                start: segment.start,
+                end: segment.end,
+                rate: Double(truncating: segment.rate as NSNumber),
+                isScheduled: true
+            ))
         }
 
         // One line series strokes the whole outline: out-of-order bars backtrack across it,
         // and a zero-length bar leaves a stray point it then connects diagonally.
-        preparedTempBasals = prepared
+        let updated = prepared
             .filter { $0.end > $0.start }
             .sorted { $0.start < $1.start }
+
+        // Reassigning an identical value would invalidate the body and re-enter this method.
+        guard updated != preparedTempBasals else { return }
+
+        preparedTempBasals = updated
+        recomputeBasalDomainMax()
     }
 
     @MainActor func findRegularBasalPoints(
@@ -289,7 +340,7 @@ extension MainChartCanvas {
     }
 
     @MainActor func calculateBasals() {
-        let dayAgoTime = Date().addingTimeInterval(-1.days.timeInterval).timeIntervalSince1970
+        let dayAgoTime = Self.secondAnchoredNow().addingTimeInterval(-1.days.timeInterval).timeIntervalSince1970
         var regularPoints = findRegularBasalPoints(
             timeBegin: dayAgoTime,
             timeEnd: state.endMarker.timeIntervalSince1970
@@ -340,6 +391,8 @@ extension MainChartCanvas {
             }
         }
 
+        guard basals != basalProfiles else { return }
         basalProfiles = basals
+        recomputeBasalDomainMax()
     }
 }
