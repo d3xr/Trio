@@ -34,7 +34,9 @@ extension TargetsEditor {
         }
 
         var hasChanges: Bool {
-            resolvedStorageRows().map { ($0.time, $0.value) } != initialStorageRows.map { ($0.time, $0.value) }
+            let current = resolvedStorageRows()
+            guard current.count == initialStorageRows.count else { return true }
+            return zip(current, initialStorageRows).contains { $0.time != $1.time || $0.value != $1.value }
         }
 
         private(set) var units: GlucoseUnits = .mgdL
