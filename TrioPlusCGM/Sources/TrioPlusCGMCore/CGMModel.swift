@@ -86,9 +86,9 @@ public struct CGMCapabilities: Equatable, Sendable {
         .ottaiGlobal: CGMCapabilities(
             reading: .hardwareVerified("Reading an active Global M8 over Bluetooth (xDrip+ 4256)"),
             history: .unverified("Backfill after reconnect via 270-record history blocks; software tests only"),
-            activation: .unverified("Global M8 activation was user-verified in xDrip+ 4256 with a 30-day request; Trio++ requests only the manufacturer-rated duration, which has not been run on hardware"),
+            activation: .unverified("Same driver path as xDrip+ 4256, where the owner activated a Global M8 with a 30-day request; not yet run on hardware from Trio++"),
             nfcWake: .notSupported("Global M8 does not need NFC wake for the studied profile"),
-            lifetimeExtension: .withheld("Writing a longer maxActive lifetime overrides the factory limit and is unconfirmed; not offered"),
+            lifetimeExtension: .unverified("xDrip+ \"Request 30 days total\" for an active sensor, ported unchanged (the owner reports success on a sensor in xDrip+; not yet run from Trio++). Readings after the manufacturer lifetime are not passed to Trio"),
             calibration: .notSupported("Sensor delivers factory-calibrated values"),
             warmup: hour, ratedLifetime: 15 * day, sampleInterval: 60,
             requiresManufacturerAccount: true, requiresNativeCalculationLibrary: false
@@ -98,7 +98,7 @@ public struct CGMCapabilities: Equatable, Sendable {
             history: .unverified("Backfill via history blocks; software tests only"),
             activation: .unverified("CN preparation/activation never run on hardware; requires manufacturer account and NFC wake of a sleeping sensor"),
             nfcWake: .withheld("NFC wake needs an NFC-entitled signing profile; not part of Trio++"),
-            lifetimeExtension: .withheld("Overrides the factory limit and is unconfirmed; not offered"),
+            lifetimeExtension: .unverified("xDrip+ \"Request 30 days total\", ported unchanged; not run on a CN sensor. Readings after the manufacturer lifetime are not passed to Trio"),
             calibration: .notSupported("Sensor delivers factory-calibrated values"),
             warmup: hour, ratedLifetime: 15 * day, sampleInterval: 60,
             requiresManufacturerAccount: true, requiresNativeCalculationLibrary: false
@@ -108,7 +108,7 @@ public struct CGMCapabilities: Equatable, Sendable {
             history: .unverified("Contiguous minute history and checkpoint recovery; software and fixture tests"),
             activation: .unverified("No explicit start command: the first history request after an explicit Connect may start an unused sensor; cold start never tested"),
             nfcWake: .notSupported("Not used by GS1"),
-            lifetimeExtension: .withheld("Publishing after the 14-day factory period is in testing in xDrip+; Trio++ stops at 14 days"),
+            lifetimeExtension: .withheld("xDrip+ \"Extend sensor session (testing)\" only lets readings after 14 days reach the graph and Trio. Trio++ keeps reading admission unchanged and stops at 14 days"),
             calibration: .notSupported("Values are computed locally by the GS1Native core"),
             warmup: hour, ratedLifetime: 14 * day, sampleInterval: 300,
             requiresManufacturerAccount: false, requiresNativeCalculationLibrary: true
@@ -118,7 +118,7 @@ public struct CGMCapabilities: Equatable, Sendable {
             history: .unverified("Driver requests history ranges; software tests only"),
             activation: .unverified("Driver can send the new-sensor/start sequence; not hardware-verified"),
             nfcWake: .notSupported("Not used by AiDex"),
-            lifetimeExtension: .notSupported("No manufacturer-supported extension"),
+            lifetimeExtension: .notSupported("No lifetime request in xDrip+. \"Reset Sensor\" restarts the session with a new factory lifetime and is not offered"),
             calibration: .notSupported("Not exposed in Trio++"),
             warmup: 2 * hour, ratedLifetime: 15 * day, sampleInterval: 60,
             requiresManufacturerAccount: false, requiresNativeCalculationLibrary: false

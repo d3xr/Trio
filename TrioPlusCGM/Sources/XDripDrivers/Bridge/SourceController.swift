@@ -17,7 +17,7 @@ public struct SourceState: Codable, Equatable, Sendable {
     public var gs1StartAuthorized = false
     public var lastGap: Date?
     public var counters = Counters()
-    /// Lifetime parameter and (simulation only) extension record. Optional for older saved states.
+    /// Lifetime parameter and the last lifetime request record. Optional for older saved states.
     public var lifetime: LifetimeState?
 
     public struct LatestReading: Codable, Equatable, Sendable {
@@ -68,8 +68,8 @@ public final class SourceController {
     {
         var restored = state
         restored.session.restoreAfterRelaunch()
-        // A simulation record never survives into a session where the experiment is closed,
-        // including restore from a backup, a cache or a switch back to this source.
+        // A simulation record (Debug test target) never survives into a session where the
+        // experiment is closed, including restore from a backup, a cache or a source switch.
         if !LifetimeExperiment.isOpen { restored.lifetime = restored.lifetime?.strippingSimulation() }
         // A write that was in flight when the app stopped can only be resolved by a later read.
         restored.lifetime?.markUncertainAfterRestart()
@@ -85,6 +85,15 @@ public final class SourceController {
     public var model: TrioPlusSensorModel { state.session.model }
     public var isRunning: Bool { bridge?.isRunning == true }
     public var driverStatus: String? { bridge?.driverStatus }
+    /// Ottai command byte as last read by the driver (3 active, ≥4 ended, -1 or nil unknown).
+    public var ottaiCommandStatus: Int? { bridge?.ottaiCommandStatus }
+
+    /// Recreates the driver so it picks up keys or preparation data saved by an account action
+    /// (xDrip+ recreates its transmitter the same way). Sends nothing by itself.
+    public func reloadDriver() {
+        guard isRunning else { return }
+        restartBridge(reason: "Sensor keys or preparation changed")
+    }
 
     public func lifecycle() -> SensorLifecycle { state.session.lifecycle(at: now()) }
     public func inSignalLoss() -> Bool { supervisor.inSignalLoss(now: now()) }
@@ -132,33 +141,61 @@ public final class SourceController {
         return true
     }
 
-    /// Simulation only: in xDrip+ an Ottai activation first requests 30 days total
-    /// (falling back to lower candidates on an ATT refusal). Outside the experiment the
-    /// driver writes only the manufacturer value and no record is kept.
+    /// Ottai: as in xDrip+, activation first requests 30 days total (lower candidates after a
+    /// sensor refusal, down to the manufacturer value) and needs a matching read-back. The
+    /// record keeps the request apart from the sensor's answer and from the observed effect.
     func beginActivationLifetimeRecord() {
-        guard LifetimeExperiment.isOpen, model == .ottaiCN || model == .ottaiGlobal else { return }
+        guard TrioPlusDriverPolicy.allowsOttaiLifetimeRequest, model == .ottaiCN || model == .ottaiGlobal else { return }
         var lifetime = state.lifetime ?? LifetimeState()
         lifetime.begin(LifetimeExtensionRecord(kind: .activationRequest, target: TimeInterval(OttaiConstants.extendedLifetimeMs) / 1000,
                                                originalLifetime: model.capabilities.ratedLifetime, sessionStart: now(),
-                                               requestedAt: now(), isSimulation: true))
+                                               requestedAt: now(), isSimulation: LifetimeExperiment.isOpen))
         state.lifetime = lifetime
-        log("SIMULATION: activation lifetime request recorded")
+        log("\(Self.simulationPrefix)Activation lifetime request recorded (up to 30 days total)")
     }
 
-    // MARK: - lifetime experiment (simulation only)
+    // MARK: - lifetime requests
 
-    /// Starts the xDrip+ lifetime experiment for this model. Internal: reachable only from the
-    /// simulation test target. Returns false (and records nothing) unless LifetimeExperiment is
-    /// open. Ottai: 30 days total on the active sensor. GS1: continued reading after 14 days.
-    func requestLifetimeExtension() -> Bool {
-        guard LifetimeExperiment.isOpen, let start = state.session.sensorStart, let bridge else { return false }
+    public enum LifetimeAction: Equatable, Sendable {
+        /// xDrip+ "Request 30 days total".
+        case request
+        /// xDrip+ "Read lifetime request result": reads only, never writes again.
+        case readResult
+    }
+
+    /// What the lifetime button does now, and why it is disabled (nil reason = enabled).
+    /// Mirrors xDrip+: offered for Ottai; enabled only while connected and the sensor
+    /// freshly reports itself active (command status 3).
+    public func lifetimeAction() -> (action: LifetimeAction, disabledReason: String?)? {
+        guard model.capabilities.lifetimeExtension.isOffered, TrioPlusDriverPolicy.allowsOttaiLifetimeRequest,
+              model == .ottaiCN || model == .ottaiGlobal else { return nil }
+        let action: LifetimeAction = (bridge?.ottaiLifetimeResultPending ?? false) || state.lifetime?.extensionRecord?.stage == .uncertain
+            ? .readResult : .request
+        if let record = state.lifetime?.extensionRecord, record.isOpen, record.stage != .uncertain {
+            return (action, "A lifetime request is in progress")
+        }
+        guard let bridge, state.connection == .connected else { return (action, "Connect to the active sensor first") }
+        guard bridge.ottaiCommandStatus == 3 else { return (action, "The sensor must freshly report an active state") }
+        guard state.session.sensorStart != nil else { return (action, "The sensor start is not known yet") }
+        return (action, nil)
+    }
+
+    /// Ottai: "Request 30 days total" on the active sensor (total from the original start, not
+    /// 30 more days), or reading the result of an earlier, interrupted request. GS1: continued
+    /// reading after 14 days, only inside the Debug simulation target. Returns false and records
+    /// nothing when the model or the moment does not allow it.
+    @discardableResult
+    public func requestLifetimeExtension() -> Bool {
+        guard let start = state.session.sensorStart, let bridge else { return false }
         let kind: LifetimeExtensionKind
         let target: TimeInterval
         switch model {
         case .ottaiCN, .ottaiGlobal:
+            guard TrioPlusDriverPolicy.allowsOttaiLifetimeRequest else { return false }
             kind = .activeRewrite
             target = TimeInterval(OttaiConstants.extendedLifetimeMs) / 1000
         case .sibionicsGS1CN:
+            guard TrioPlusDriverPolicy.allowsGS1ExtendedReading else { return false }
             kind = .continuedReading
             target = GS1Policy.extendedLifetime
         case .aidex:
@@ -169,13 +206,13 @@ public final class SourceController {
         // the record keeps its original request time so the history is not rewritten.
         var record = state.lifetime?.extensionRecord.flatMap { $0.stage == .uncertain ? $0 : nil }
             ?? LifetimeExtensionRecord(kind: kind, target: target, originalLifetime: state.session.lifetime,
-                                       sessionStart: start, requestedAt: now(), isSimulation: true)
+                                       sessionStart: start, requestedAt: now(), isSimulation: LifetimeExperiment.isOpen)
         guard bridge.requestLifetimeExtension(true) else { return false }
         if kind == .continuedReading { record.markLocalConsent(at: now()) }
         var lifetime = state.lifetime ?? LifetimeState()
         lifetime.begin(record)
         state.lifetime = lifetime
-        log("SIMULATION: lifetime experiment requested (\(kind.rawValue))")
+        log("\(Self.simulationPrefix)Lifetime request by user (\(kind.rawValue))")
         changed()
         return true
     }
@@ -188,6 +225,22 @@ public final class SourceController {
         state.lifetime?.update { $0.fail(at: date, detail: "Withdrawn by user") }
         changed()
     }
+
+    /// AiDex: xDrip+ "Unpair Sensor" (DELETE_BOND). Explicit user action only.
+    @discardableResult
+    public func unpairAidex() -> Bool {
+        guard model == .aidex else { return false }
+        guard let bridge, state.connection == .connected, bridge.unpairAidex() else {
+            log("Unpair not sent: connect to the AiDex sensor first")
+            changed()
+            return false
+        }
+        log("Unpair Sensor (DELETE_BOND) sent by user; the sensor must be paired again to reconnect")
+        changed()
+        return true
+    }
+
+    private static var simulationPrefix: String { LifetimeExperiment.isOpen ? "SIMULATION: " : "" }
 
     /// GS1 only: the user accepts that the first history request may start an unused sensor.
     public func authorizeGS1Start(_ authorized: Bool) {
@@ -223,7 +276,7 @@ public final class SourceController {
             if record.kind != .continuedReading { stale = record.resolveStale(at: date, driverStatus: status) }
         }
         if stale, let record = state.lifetime?.extensionRecord {
-            log("SIMULATION: lifetime request \(record.stage.rawValue) without a driver result")
+            log("\(Self.simulationPrefix)Lifetime request \(record.stage.rawValue) without a driver result")
             changed()
         }
         switch supervisor.tick(now: now()) {
@@ -306,12 +359,12 @@ public final class SourceController {
             lifetime.parameter = LifetimeParameter(value: value, source: source, observedAt: date)
             state.lifetime = lifetime
         case let .lifetimeProgress(progress):
-            guard LifetimeExperiment.isOpen, state.lifetime?.extensionRecord != nil else {
-                log("Ignored lifetime progress outside a simulation experiment")
+            guard state.lifetime?.extensionRecord != nil else {
+                log("Ignored lifetime progress without a user request")
                 break
             }
             state.lifetime?.update { $0.apply(progress, at: date) }
-            log("SIMULATION: lifetime \(state.lifetime?.extensionRecord?.stage.rawValue ?? "")")
+            log("\(Self.simulationPrefix)Lifetime request: \(state.lifetime?.extensionRecord?.stage.rawValue ?? "")")
         case let .warmup(warmup):
             state.session.reportedWarmup = warmup
         case let .batteryPercent(percent):

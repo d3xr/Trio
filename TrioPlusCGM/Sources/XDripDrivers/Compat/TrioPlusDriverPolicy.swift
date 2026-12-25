@@ -1,23 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import Foundation
-// Trio++ policy applied on top of the imported xDrip+ drivers.
-//
-// The xDrip+ lifetime features (Ottai: request 30 days at activation and rewrite the
-// lifetime of an active sensor; GS1: keep publishing after the 14-day factory period)
-// override a factory limit and are unconfirmed on hardware. Trio++ keeps their code
-// intact and runs it only inside `LifetimeExperiment`, which can be opened exclusively
-// from a test target, in a Debug build, on Linux or the iOS Simulator (no radio).
-// On a physical iPhone and in every Release build it is closed at compile time.
+// Trio++ policy applied on top of the imported xDrip+ drivers, per model, for the
+// single Trio++ app. Sensor-management functions of the owner's xDrip+ be10b6a are
+// kept as in xDrip+ unless their effect would change which readings reach Trio, or
+// would restart a sensor's manufacturer lifetime. Reading admission (ReadingGate:
+// warm-up, manufacturer lifetime, ordering, plausibility) is not affected by any of them.
 public enum TrioPlusDriverPolicy {
-    /// True only while a simulation-only lifetime experiment is open.
-    public static var allowsLifetimeOverride: Bool { LifetimeExperiment.isOpen }
+    /// Ottai: xDrip+'s lifetime requests, unchanged: activation asks for up to 30 days total
+    /// (lower candidates after a sensor refusal), and "Request 30 days total" on an active sensor
+    /// with a durable intent, ACK and read-back. The sensor firmware accepts or refuses.
+    /// Readings after the manufacturer lifetime still do not reach Trio.
+    public static let allowsOttaiLifetimeRequest = true
+    /// GS1: xDrip+'s "Extend sensor session (testing)" only lets readings after 14 days into
+    /// the main graph and Trio, i.e. it changes reading admission. Not offered in the app;
+    /// available only inside a Debug `LifetimeExperiment`.
+    public static var allowsGS1ExtendedReading: Bool { LifetimeExperiment.isOpen }
     /// Ottai/Syai: xDrip+ can upload accepted readings to the manufacturer cloud.
     /// Trio++ keeps glucose on the phone.
     public static let allowsManufacturerCloudUpload = false
-    /// AiDex: CLEAR_STORAGE (0xF3) and DELETE_BOND (0xF2) sensor commands are not offered.
-    public static let allowsDestructiveSensorCommands = false
+    /// AiDex "Reset Sensor": CLEAR_STORAGE (0xF3), then SET_NEW_SENSOR (0x20) with the current
+    /// time. On a worn sensor this starts a new session and a new factory lifetime, so it is
+    /// not offered. "Unpair Sensor" (DELETE_BOND 0xF2) is offered as in xDrip+.
+    public static let allowsAidexReset = false
 
-    static let lifetimeOverrideRefusal = "Trio++ does not change the sensor lifetime set by the manufacturer."
+    static let gs1ExtendedReadingRefusal = "Trio++ stops GS1 readings at the 14-day manufacturer lifetime."
 }
 
 /// Gate for the experimental lifetime paths of the imported drivers.

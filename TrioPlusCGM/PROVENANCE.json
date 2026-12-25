@@ -73,8 +73,8 @@
       "path": "Aidex/CGMAidexTransmitter.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Aidex/CGMAidexTransmitter.swift",
       "sha256": "4085b2c3d3f4ec769e2dfdc77686813605b63596a6cecd107ccb871f8f4b88d6",
-      "patched": "CLEAR_STORAGE/DELETE_BOND commands disabled (TrioPlusDriverPolicy)",
-      "currentSha256": "9b68bbfc06adf73a1476bd14282abf397fda464a792e46d7a6aca1dae9e9b96e"
+      "patched": "Reset Sensor (CLEAR_STORAGE + SET_NEW_SENSOR, restarts the session) disabled (TrioPlusDriverPolicy.allowsAidexReset)",
+      "currentSha256": "99e05af6f17d1c928048a45a2195cff73be77a175eb3f3496f1287e72bdc896d"
     },
     {
       "path": "Aidex/CGMAidexTransmitterDelegate.swift",
@@ -122,8 +122,8 @@
       "path": "Ottai/CGMOttaiTransmitter.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Ottai/CGMOttaiTransmitter.swift",
       "sha256": "74d7c6577fc6b85bdafc9458ee9bc7504b1673cecac84fbc5c46b5e4aecab45f",
-      "patched": "lifetime above the rated value written only inside a simulated LifetimeExperiment; manufacturer cloud upload disabled (TrioPlusDriverPolicy); read-only trioPlusLifetimeProgress observer",
-      "currentSha256": "b023fa27bbca3f93c88b394a43da59066be05f8d7731ac5c948f4cdef18e1a47"
+      "patched": "manufacturer cloud upload disabled (TrioPlusDriverPolicy); read-only trioPlusLifetimeProgress observer",
+      "currentSha256": "03f8f278973fc4243eee6ffd46c1b5f94efb18e93c4e8b9f721a6627ac004f4c"
     },
     {
       "path": "Ottai/Core/OttaiAccountSensors.swift",
@@ -148,9 +148,7 @@
     {
       "path": "Ottai/Core/OttaiConstants.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Ottai/Core/OttaiConstants.swift",
-      "sha256": "baa347d31bb7ffde83732c4bd66aba88132c8b02a6b5cd07a08e95d490cd0660",
-      "patched": "activation requests only the manufacturer-rated lifetime outside a simulated LifetimeExperiment (TrioPlusDriverPolicy)",
-      "currentSha256": "e976ca25d27c44c33caff12dbd7412815da12b8e17791a1c70550ad74cab86bf"
+      "sha256": "baa347d31bb7ffde83732c4bd66aba88132c8b02a6b5cd07a08e95d490cd0660"
     },
     {
       "path": "Ottai/Core/OttaiCrypto.swift",
@@ -246,8 +244,8 @@
       "path": "Sibionics/GS1Session.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Sibionics/GS1Session.swift",
       "sha256": "c982345edc38336e03fbf761682719e0fbc89daf83d5f51ca11a0091bce3b8ce",
-      "patched": "GS1Native import made optional; extended (post-14-day) consent only inside a simulated LifetimeExperiment (TrioPlusDriverPolicy)",
-      "currentSha256": "c94917c4d53a707d6821699ea444709d0e1d027f993a3b9775f8ec4531850397"
+      "patched": "GS1Native import made optional; extended (post-14-day) reading consent only inside a Debug LifetimeExperiment (TrioPlusDriverPolicy.allowsGS1ExtendedReading)",
+      "currentSha256": "1cc1d94b6bd5f087d3a6aaca3c3789e275225a23687fdfa0be82febeef6783d8"
     },
     {
       "path": "UIPolicy/OttaiNewSensorPreparationPolicy.swift",

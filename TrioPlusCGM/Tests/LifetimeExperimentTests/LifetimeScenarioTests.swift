@@ -388,7 +388,7 @@ final class LifetimeScenarioTests: XCTestCase {
 
     // MARK: - closed experiment
 
-    func testClosedExperimentDropsSimulationRecordsAndRefusesEverything() throws {
+    func testClosedExperimentDropsSimulationRecordsOnRestore() throws {
         let s = OttaiScenario(clock: clock)
         defer { s.clean() }
         s.runActiveRequest()
@@ -407,19 +407,16 @@ final class LifetimeScenarioTests: XCTestCase {
         XCTAssertFalse(restored.requestLifetimeExtension())
         restored.handle(.lifetimeProgress(.sent(target: 30 * day)))
         XCTAssertNil(restored.state.lifetime?.extensionRecord)
-        restored.beginActivationLifetimeRecord()
-        XCTAssertNil(restored.state.lifetime?.extensionRecord)
         let presentation = LifetimePresentation.make(session: restored.state.session, lifetime: restored.state.lifetime, now: clock.now)
-        XCTAssertFalse(presentation.rows.contains { $0.id == "simulation" })
-        XCTAssertFalse(presentation.extensionActionAvailable)
+        XCTAssertFalse(presentation.rows.contains { $0.id == "simulation" || $0.id == "request" || $0.id == "history" })
     }
 
-    func testPresentationMarksSimulationAndNeverOffersAnAction() {
+    func testPresentationMarksSimulationRecords() {
         let s = OttaiScenario(clock: clock)
         defer { s.clean() }
         s.runActiveRequest()
         let p = LifetimePresentation.make(session: s.controller.state.session, lifetime: s.controller.state.lifetime, now: clock.now)
-        XCTAssertFalse(p.extensionActionAvailable)
+        XCTAssertFalse(p.rows.contains { $0.id == "request" }, "a simulation record is never shown as a sensor request")
         let rows = Dictionary(uniqueKeysWithValues: p.rows.map { ($0.id, $0) })
         XCTAssertEqual(rows["rated"]?.value, "15 d")
         XCTAssertTrue(rows["parameter"]?.value.contains("30 d, read from sensor") ?? false)

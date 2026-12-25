@@ -338,7 +338,8 @@ class CGMAidexTransmitter: BluetoothTransmitter, CGMTransmitter {
 
     /// Sends CLEAR_STORAGE (0xF3) command to the sensor.
     func resetSensor() {
-        guard TrioPlusDriverPolicy.allowsDestructiveSensorCommands else { return }
+        // Trio++: restarts the sensor session with a new factory lifetime; not offered.
+        guard TrioPlusDriverPolicy.allowsAidexReset else { return }
         // Persist current time as the effective sensor activation timestamp.
         // After CLEAR_STORAGE, the sensor may continue reporting a stale
         // factory start time via 0x21 — this persisted value acts as a fallback.
@@ -353,7 +354,6 @@ class CGMAidexTransmitter: BluetoothTransmitter, CGMTransmitter {
 
     /// Sends DELETE_BOND (0xF2) command — removes only the vendor-level bond
     func unpairSensor() {
-        guard TrioPlusDriverPolicy.allowsDestructiveSensorCommands else { return }
         // Clear persisted activation timestamp on unpair.
         lastSensorActivationTimestampMs = 0
         aidexSensor?.unpairSensor()

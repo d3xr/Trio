@@ -4,8 +4,10 @@
 //   2. the lifetime parameter reported or read back from the sensor or cloud,
 //   3. an extension request and its transport progress (requested → sent → ACK → parameter read back),
 //   4. the actual effect: whether the sensor kept producing data after its original end.
-// An extension record can only be created inside a simulation-only experiment, is always
-// marked as simulation, and is dropped when state is restored outside that experiment.
+// A record comes from an explicit user request in the app (Ottai) or from the Debug
+// simulation target; simulation records are marked and dropped outside that target.
+// A command answer (ACK) is never shown as a confirmed parameter, and a confirmed
+// parameter is never shown as an actual extension: only observed data shows the effect.
 import Foundation
 
 public enum LifetimeParameterSource: String, Codable, Sendable {
@@ -84,7 +86,7 @@ public struct LifetimeExtensionRecord: Codable, Equatable, Sendable {
     public let originalLifetime: TimeInterval
     public private(set) var sessionStart: Date
     public let requestedAt: Date
-    /// Always true in Trio++: records exist only inside the simulation-only experiment.
+    /// True only for records created inside the Debug simulation target (LifetimeExperiment).
     public let isSimulation: Bool
     public private(set) var stage: LifetimeExtensionStage
     public private(set) var sentAt: Date?
@@ -257,7 +259,8 @@ public struct LifetimePresentation: Equatable, Sendable {
         public init(id: String, title: String, value: String) { self.id = id; self.title = title; self.value = value }
     }
     public let rows: [Row]
-    /// Extension is never actionable on a real sensor in Trio++.
+    /// The model offers a lifetime request in the app (Ottai). Whether it can be sent now
+    /// depends on the live sensor state; the source controller decides that.
     public let extensionActionAvailable: Bool
 
     public static func make(session: SensorSession, lifetime: LifetimeState?, now: Date,
@@ -291,10 +294,52 @@ public struct LifetimePresentation: Equatable, Sendable {
             rows.append(Row(id: "parameter", title: "Lifetime parameter", value: value))
         }
         rows.append(Row(id: "extension", title: "Extension", value: extensionText(model: model)))
-        if let record = lifetime?.extensionRecord, record.isSimulation {
-            rows.append(Row(id: "simulation", title: "SIMULATION (not a physical sensor)", value: simulationText(record, now: now)))
+        if let record = lifetime?.extensionRecord {
+            if record.isSimulation {
+                rows.append(Row(id: "simulation", title: "SIMULATION (not a physical sensor)", value: simulationText(record, now: now)))
+            } else {
+                rows.append(Row(id: "request", title: requestTitle(record.kind), value: stageText(record)))
+                rows.append(Row(id: "effect", title: "Data after the original end", value: effectText(record, now: now)))
+            }
         }
-        return LifetimePresentation(rows: rows, extensionActionAvailable: false)
+        let previous = (lifetime?.history ?? []).filter { !$0.isSimulation }
+        if let last = previous.last {
+            rows.append(Row(id: "history", title: "Earlier requests", value: "\(previous.count); last: \(stageText(last))"))
+        }
+        return LifetimePresentation(rows: rows, extensionActionAvailable: model.capabilities.lifetimeExtension.isOffered)
+    }
+
+    static func requestTitle(_ kind: LifetimeExtensionKind) -> String {
+        switch kind {
+        case .activationRequest: return "Lifetime requested at activation"
+        case .activeRewrite: return "30 days total request"
+        case .continuedReading: return "Continued reading"
+        }
+    }
+
+    /// Transport and parameter stages only; never the actual effect.
+    static func stageText(_ r: LifetimeExtensionRecord) -> String {
+        switch r.stage {
+        case .requested: return r.kind == .continuedReading ? "local consent on, nothing sent to the sensor" : "requested, not sent yet"
+        case .sent: return "write sent, no answer yet"
+        case .acknowledged: return "write acknowledged by Bluetooth, parameter not read back yet"
+        case .parameterConfirmed:
+            let value = r.confirmedValue.map(days) ?? "?"
+            return r.confirmedValue.map { abs($0 - r.requestedTarget) < 1 } ?? true
+                ? "parameter read back from the sensor: \(value)" : "parameter read back: \(value) (requested \(days(r.requestedTarget)))"
+        case .alreadySatisfied: return "parameter already at or above the target, nothing written"
+        case .failed: return "failed: \(r.detail ?? "")"
+        case .uncertain: return "unknown (interrupted); tap Read lifetime request result, nothing is written again"
+        }
+    }
+
+    static func effectText(_ r: LifetimeExtensionRecord, now: Date) -> String {
+        switch r.effect(at: now) {
+        case .notYetDue: return "original end not reached yet"
+        case .unknown: return "not observed"
+        case .continuedPastOriginalEnd: return "the sensor sent data after the original end; Trio++ did not pass it to Trio"
+        case .stoppedAtOriginalEnd: return "the sensor stopped at the original end"
+        }
     }
 
     static func days(_ t: TimeInterval) -> String {
@@ -313,17 +358,9 @@ public struct LifetimePresentation: Equatable, Sendable {
     static func extensionText(model: TrioPlusSensorModel) -> String {
         switch model.capabilities.lifetimeExtension {
         case let .hardwareVerified(note): return "Verified: \(note)"
-        case .unverified: return "Not verified on a sensor"
-        case .notSupported: return "Not supported by the manufacturer"
-        case .withheld:
-            switch model {
-            case .ottaiCN, .ottaiGlobal:
-                return "The xDrip+ 30-day request is unverified on sensors; it runs only in the simulation test target and is never sent to a sensor"
-            case .sibionicsGS1CN:
-                return "Reading after 14 days (in testing in xDrip+) runs only in the simulation test target; Trio receives no readings after 14 days"
-            case .aidex:
-                return "Not supported"
-            }
+        case let .unverified(note): return note
+        case let .notSupported(note): return note
+        case let .withheld(note): return note
         }
     }
 

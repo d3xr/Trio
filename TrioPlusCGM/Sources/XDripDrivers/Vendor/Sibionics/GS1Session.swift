@@ -36,25 +36,25 @@ enum GS1ExtendedReadingConsent {
     private static func key(_ identity: String) -> String { "gs1_extended_glucose_v1_" + GS1Journal.hash(Data(identity.utf8)) }
     static func isEnabled(_ identity: String) -> Bool {
         // Trio++: publication stops at the 14-day factory period.
-        guard TrioPlusDriverPolicy.allowsLifetimeOverride else { return false }
+        guard TrioPlusDriverPolicy.allowsGS1ExtendedReading else { return false }
         lock.lock(); defer { lock.unlock() }
         return UserDefaults.standard.bool(forKey: key(identity))
     }
     static func setEnabled(_ enabled: Bool, identity: String) {
-        guard TrioPlusDriverPolicy.allowsLifetimeOverride || !enabled else { return }
+        guard TrioPlusDriverPolicy.allowsGS1ExtendedReading || !enabled else { return }
         lock.lock(); defer { lock.unlock() }
         generations[identity, default: 0] &+= 1
         if enabled { UserDefaults.standard.set(true, forKey: key(identity)) }
         else { UserDefaults.standard.removeObject(forKey: key(identity)) }
     }
     static func token(_ identity: String) -> Token? {
-        guard TrioPlusDriverPolicy.allowsLifetimeOverride else { return nil }
+        guard TrioPlusDriverPolicy.allowsGS1ExtendedReading else { return nil }
         lock.lock(); defer { lock.unlock() }
         guard UserDefaults.standard.bool(forKey: key(identity)) else { return nil }
         return Token(identity: identity, generation: generations[identity, default: 0])
     }
     static func allows(_ token: Token) -> Bool {
-        guard TrioPlusDriverPolicy.allowsLifetimeOverride else { return false }
+        guard TrioPlusDriverPolicy.allowsGS1ExtendedReading else { return false }
         lock.lock(); defer { lock.unlock() }
         return UserDefaults.standard.bool(forKey: key(token.identity)) && generations[token.identity, default: 0] == token.generation
     }

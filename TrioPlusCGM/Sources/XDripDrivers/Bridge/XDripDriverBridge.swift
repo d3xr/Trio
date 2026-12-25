@@ -16,7 +16,7 @@ public enum DriverEvent: Equatable, Sendable {
     case lifetime(TimeInterval)
     /// The lifetime parameter as reported by the sensor or cloud, unclamped, with its source. Display only.
     case lifetimeParameter(TimeInterval, LifetimeParameterSource)
-    /// Progress of a lifetime transaction (only ever produced inside a simulated LifetimeExperiment).
+    /// Progress of an Ottai lifetime transaction (activation request or active 30-day request).
     case lifetimeProgress(LifetimeTransportProgress)
     case warmup(TimeInterval)
     case batteryPercent(Int)
@@ -143,25 +143,43 @@ public final class XDripDriverBridge: NSObject {
         }
     }
 
-    /// Simulation-only: asks the driver for the xDrip+ lifetime experiment of this model.
-    /// Ottai: request 30 days total on the active sensor. GS1: allow continued reading after
-    /// 14 days (local consent; nothing is sent to the sensor). The driver itself refuses
-    /// unless LifetimeExperiment is open and its transport is simulated.
-    func requestLifetimeExtension(_ enabled: Bool = true) -> Bool {
-        guard LifetimeExperiment.isOpen else { return false }
+    /// Ottai: xDrip+ "Request 30 days total" on the active sensor, or, while a durable intent
+    /// is left from an earlier request, "Read lifetime request result" (reads only). The driver
+    /// checks fresh status and parameter itself; the sensor accepts or refuses the write.
+    /// GS1 (Debug LifetimeExperiment only): local consent for reading after 14 days.
+    public func requestLifetimeExtension(_ enabled: Bool = true) -> Bool {
         switch model {
         case .ottaiCN, .ottaiGlobal:
-            guard enabled, let ottai = transmitter as? CGMOttaiTransmitter else { return false }
+            guard TrioPlusDriverPolicy.allowsOttaiLifetimeRequest, enabled,
+                  let ottai = transmitter as? CGMOttaiTransmitter else { return false }
             ottai.extendActiveSensorLifetime()
             return true
         case .sibionicsGS1CN:
-            guard let gs1 = transmitter as? CGMSibionicsTransmitter else { return false }
+            guard TrioPlusDriverPolicy.allowsGS1ExtendedReading || !enabled,
+                  let gs1 = transmitter as? CGMSibionicsTransmitter else { return false }
             gs1.setExtendedReadingEnabled(enabled)
             refreshLifetime()
             return true
         case .aidex:
             return false
         }
+    }
+
+    /// Ottai: the sensor's command byte as last read (3 active, ≥4 ended, -1 not read yet).
+    public var ottaiCommandStatus: Int? { (transmitter as? CGMOttaiTransmitter)?.sensorCommandStatus }
+
+    /// Ottai: a lifetime request whose result has not been read yet is stored on this phone.
+    public var ottaiLifetimeResultPending: Bool {
+        guard model == .ottaiCN || model == .ottaiGlobal else { return false }
+        return OttaiRegistry.hasLifetimeIntent(OttaiConstants.canonicalSensorId(identity.primary))
+    }
+
+    /// AiDex: xDrip+ "Unpair Sensor" — DELETE_BOND (0xF2) and the driver clears its stored
+    /// activation time. The sensor needs pairing again to reconnect.
+    public func unpairAidex() -> Bool {
+        guard let aidex = transmitter as? CGMAidexTransmitter else { return false }
+        aidex.unpairSensor()
+        return true
     }
 
     var ottaiTransmitterForTesting: CGMOttaiTransmitter? { transmitter as? CGMOttaiTransmitter }

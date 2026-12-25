@@ -188,8 +188,6 @@ enum OttaiConstants {
         let cloudMs = sanitizeActiveExpireMs(cloudActiveExpireMs) > 0
             ? sanitizeActiveExpireMs(cloudActiveExpireMs)
             : defaultActiveExpireMs
-        // Trio++: activation writes only the manufacturer-rated duration.
-        guard TrioPlusDriverPolicy.allowsLifetimeOverride else { return [min(cloudMs, extendedLifetimeMs)] }
         var candidates: [Int64] = []
         var days = extendedLifetimeDays
         while days >= 15 {

@@ -18,9 +18,14 @@ final class CapabilityMatrixTests: XCTestCase {
         for model in TrioPlusSensorModel.allCases { XCTAssertNotNil(CGMCapabilities.matrix[model], model.rawValue) }
     }
 
-    func testLifetimeOverrideIsNeverOffered() {
+    /// Ottai offers the xDrip+ 30-day request; GS1 continued reading and AiDex reset are not
+    /// offered; none is marked as verified on hardware from Trio++.
+    func testLifetimeRequestIsOfferedOnlyForOttaiAndNeverMarkedVerified() {
+        XCTAssertEqual(TrioPlusSensorModel.allCases.filter { $0.capabilities.lifetimeExtension.isOffered }, [.ottaiCN, .ottaiGlobal])
         for model in TrioPlusSensorModel.allCases {
-            XCTAssertFalse(model.capabilities.lifetimeExtension.isOffered, model.rawValue)
+            XCTAssertFalse(model.capabilities.lifetimeExtension.isHardwareVerified, model.rawValue)
+            // The accepted lifetime is always the manufacturer value.
+            XCTAssertLessThanOrEqual(model.capabilities.ratedLifetime, 15 * 86400, model.rawValue)
         }
     }
 
@@ -203,6 +208,37 @@ final class DosingInterlockTests: XCTestCase {
     func testFeatureIsOffByDefault() {
         let defaults = UserDefaults(suiteName: "trioplus.feature.\(UUID().uuidString)")!
         XCTAssertFalse(TrioPlusCGMFeature.isEnabled(defaults: defaults))
+    }
+}
+
+/// Regression pin for stage 3: the interlock behaves exactly as at Trio+ 18ec71d.
+final class DosingInterlockRegressionTests: XCTestCase {
+    func testIdentifiersAndVerifiedSetAreUnchanged() {
+        XCTAssertEqual(TrioPlusDosingInterlock.unverifiedSourceIdentifiers, ["TrioPlusOttaiCGM", "TrioPlusGS1CGM", "TrioPlusAidexCGM"])
+        XCTAssertTrue(TrioPlusDosingInterlock.independentlyVerifiedSources.isEmpty)
+        XCTAssertEqual(TrioPlusDosingInterlock.carryOver, 3600)
+        XCTAssertEqual(TrioPlusDosingInterlock.lastUnverifiedReadingKey, "TrioPlusCGM.lastUnverifiedReadingDate")
+    }
+
+    func testCarryOverBoundaries() {
+        func decide(_ offset: TimeInterval) -> TrioPlusDosingInterlock.Decision {
+            TrioPlusDosingInterlock.decision(activeCGMIdentifier: "G7CGMManager", lastUnverifiedReading: t0.addingTimeInterval(offset), now: t0)
+        }
+        if case .allowed = decide(-3599) { XCTFail("59:59 old must block") }
+        XCTAssertEqual(decide(-3600), .allowed)
+        if case .allowed = decide(0) { XCTFail("a reading now must block") }
+        if case .allowed = decide(299) { XCTFail("a reading less than 5 min in the future must block") }
+        XCTAssertEqual(decide(300), .allowed, "a reading 5 min or more in the future is ignored, as before")
+    }
+
+    func testActiveTrioPlusSourceBlocksRegardlessOfReadingAge() {
+        for id in TrioPlusDosingInterlock.unverifiedSourceIdentifiers {
+            for last in [nil, t0.addingTimeInterval(-86400)] as [Date?] {
+                guard case .blocked = TrioPlusDosingInterlock.decision(activeCGMIdentifier: id, lastUnverifiedReading: last, now: t0) else {
+                    return XCTFail(id)
+                }
+            }
+        }
     }
 }
 
