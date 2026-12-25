@@ -84,7 +84,7 @@ public enum SensorConnectionState: String, Codable, Sendable {
 
 /// Persistent session record for one physical sensor.
 public struct SensorSession: Codable, Equatable, Sendable {
-    public let model: CGMModel
+    public let model: TrioPlusSensorModel
     /// Sensor identity entered by the user (Ottai MAC/cloud ID, GS1 code, AiDex serial).
     public let sensorIdentifier: String
     public var bluetoothIdentifier: UUID?
@@ -99,7 +99,7 @@ public struct SensorSession: Codable, Equatable, Sendable {
     public var lastCommand: SensorCommandRecord?
     public var firmware: String?
 
-    public init(model: CGMModel, sensorIdentifier: String) {
+    public init(model: TrioPlusSensorModel, sensorIdentifier: String) {
         self.model = model
         self.sensorIdentifier = sensorIdentifier
         sensorStartConfirmed = false

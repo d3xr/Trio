@@ -43,7 +43,7 @@ public enum DriverStartError: Error, Equatable {
 /// Owns one transmitter. All callbacks are forwarded to `onEvent` on the main queue,
 /// mirroring xDrip+, where readings are delivered on main.
 public final class XDripDriverBridge: NSObject {
-    public let model: CGMModel
+    public let model: TrioPlusSensorModel
     public let identity: SensorIdentity
     public var onEvent: ((DriverEvent) -> Void)?
 
@@ -54,14 +54,14 @@ public final class XDripDriverBridge: NSObject {
 
     /// - Parameter gs1StartAuthorized: GS1 has no explicit start command; the first history
     ///   request after Connect may start an unused sensor. The user must authorize that.
-    public init(model: CGMModel, identity: SensorIdentity, gs1StartAuthorized: Bool = false) {
+    public init(model: TrioPlusSensorModel, identity: SensorIdentity, gs1StartAuthorized: Bool = false) {
         self.model = model
         self.identity = identity
         self.gs1StartAuthorized = gs1StartAuthorized
         super.init()
     }
 
-    public static func validate(_ identity: SensorIdentity, for model: CGMModel) -> DriverStartError? {
+    public static func validate(_ identity: SensorIdentity, for model: TrioPlusSensorModel) -> DriverStartError? {
         switch model {
         case .ottaiCN, .ottaiGlobal:
             return OttaiConstants.looksLikeMac(OttaiConstants.canonicalSensorId(identity.primary))

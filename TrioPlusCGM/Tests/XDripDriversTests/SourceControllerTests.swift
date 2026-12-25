@@ -9,7 +9,7 @@ final class SourceControllerTests: XCTestCase {
     private var clock = Date(timeIntervalSince1970: 1_798_000_000)
     private var delivered: [[AcceptedReading]] = []
 
-    private func controller(_ model: CGMModel = .ottaiGlobal, state: SourceState? = nil) -> SourceController {
+    private func controller(_ model: TrioPlusSensorModel = .ottaiGlobal, state: SourceState? = nil) -> SourceController {
         let c = SourceController(state: state ?? SourceState(model: model, identity: SensorIdentity(primary: "AABBCCDDEEFF")),
                                  now: { [unowned self] in self.clock })
         c.onGlucose = { [unowned self] in self.delivered.append($0) }

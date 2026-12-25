@@ -32,7 +32,7 @@ public struct SourceState: Codable, Equatable, Sendable {
         public var driverRecreations = 0
     }
 
-    public init(model: CGMModel, identity: SensorIdentity) {
+    public init(model: TrioPlusSensorModel, identity: SensorIdentity) {
         session = SensorSession(model: model, sensorIdentifier: identity.primary)
         self.identity = identity
     }
@@ -57,10 +57,10 @@ public final class SourceController {
     private var gate: ReadingGate
     private var supervisor: ConnectionSupervisor
     private let now: () -> Date
-    private let makeBridge: (CGMModel, SensorIdentity, Bool) -> XDripDriverBridge
+    private let makeBridge: (TrioPlusSensorModel, SensorIdentity, Bool) -> XDripDriverBridge
 
     public init(state: SourceState, now: @escaping () -> Date = Date.init,
-                makeBridge: @escaping (CGMModel, SensorIdentity, Bool) -> XDripDriverBridge = {
+                makeBridge: @escaping (TrioPlusSensorModel, SensorIdentity, Bool) -> XDripDriverBridge = {
                     XDripDriverBridge(model: $0, identity: $1, gs1StartAuthorized: $2)
                 })
     {
@@ -75,7 +75,7 @@ public final class SourceController {
         if let last = state.latest?.date { supervisor.noteReading(at: last) }
     }
 
-    public var model: CGMModel { state.session.model }
+    public var model: TrioPlusSensorModel { state.session.model }
     public var isRunning: Bool { bridge?.isRunning == true }
     public var driverStatus: String? { bridge?.driverStatus }
 

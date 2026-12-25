@@ -3,7 +3,7 @@
 import Foundation
 
 /// Sensor families imported from the owner's xDrip+ build (d3xr/xdrip-plus custom-build be10b6a).
-public enum CGMModel: String, Codable, CaseIterable, Sendable {
+public enum TrioPlusSensorModel: String, Codable, CaseIterable, Sendable {
     case ottaiCN
     case ottaiGlobal
     case sibionicsGS1CN
@@ -82,7 +82,7 @@ public struct CGMCapabilities: Equatable, Sendable {
     static let hour: TimeInterval = 3600
     static let day: TimeInterval = 86400
 
-    public static let matrix: [CGMModel: CGMCapabilities] = [
+    public static let matrix: [TrioPlusSensorModel: CGMCapabilities] = [
         .ottaiGlobal: CGMCapabilities(
             reading: .hardwareVerified("Reading an active Global M8 over Bluetooth (xDrip+ 4256)"),
             history: .unverified("Backfill after reconnect via 270-record history blocks; software tests only"),

@@ -2,6 +2,7 @@
 // Trio++ CGM module. On Apple platforms it has no dependencies; Xcode links its
 // products into the Trio target. On Linux, small shims stand in for Apple
 // frameworks so that the imported drivers compile and run in unit tests.
+import Foundation
 import PackageDescription
 
 #if os(Linux)
@@ -22,8 +23,13 @@ let shimTargets: [Target] = [
 let shimDependencies: [Target.Dependency] = shimNames.map { .target(name: $0) }
 #else
 let platformDependencies: [Package.Dependency] = []
-let shimTargets: [Target] = []
-let shimDependencies: [Target.Dependency] = []
+// GS1Native is optional and never stored in Git: scripts/fetch-gs1native.sh installs the
+// SHA-256-pinned binary. Without it the GS1 source compiles but never publishes glucose.
+let packageDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let hasGS1Native = FileManager.default.fileExists(atPath: packageDirectory + "/Vendor/GS1Native/GS1Native.xcframework/Info.plist")
+let shimTargets: [Target] = hasGS1Native
+    ? [.binaryTarget(name: "GS1Native", path: "Vendor/GS1Native/GS1Native.xcframework")] : []
+let shimDependencies: [Target.Dependency] = hasGS1Native ? [.target(name: "GS1Native")] : []
 #endif
 
 let package = Package(

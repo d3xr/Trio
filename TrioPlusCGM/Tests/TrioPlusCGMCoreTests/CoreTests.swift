@@ -5,7 +5,7 @@ import XCTest
 
 private let t0 = Date(timeIntervalSince1970: 1_798_000_000) // 2026-12-23
 
-private func activeSession(_ model: CGMModel = .ottaiGlobal, start: Date = t0.addingTimeInterval(-2 * 86400)) -> SensorSession {
+private func activeSession(_ model: TrioPlusSensorModel = .ottaiGlobal, start: Date = t0.addingTimeInterval(-2 * 86400)) -> SensorSession {
     var s = SensorSession(model: model, sensorIdentifier: "TEST-SENSOR")
     s.sensorStart = start
     s.sensorStartConfirmed = true
@@ -15,28 +15,28 @@ private func activeSession(_ model: CGMModel = .ottaiGlobal, start: Date = t0.ad
 
 final class CapabilityMatrixTests: XCTestCase {
     func testEveryModelHasCapabilities() {
-        for model in CGMModel.allCases { XCTAssertNotNil(CGMCapabilities.matrix[model], model.rawValue) }
+        for model in TrioPlusSensorModel.allCases { XCTAssertNotNil(CGMCapabilities.matrix[model], model.rawValue) }
     }
 
     func testLifetimeOverrideIsNeverOffered() {
-        for model in CGMModel.allCases {
+        for model in TrioPlusSensorModel.allCases {
             XCTAssertFalse(model.capabilities.lifetimeExtension.isOffered, model.rawValue)
         }
     }
 
     func testOnlyOwnerConfirmedReadingsAreMarkedHardwareVerified() {
-        XCTAssertTrue(CGMModel.ottaiGlobal.capabilities.reading.isHardwareVerified)
-        XCTAssertTrue(CGMModel.sibionicsGS1CN.capabilities.reading.isHardwareVerified)
-        XCTAssertFalse(CGMModel.ottaiCN.capabilities.reading.isHardwareVerified)
-        XCTAssertFalse(CGMModel.aidex.capabilities.reading.isHardwareVerified)
-        for model in CGMModel.allCases {
+        XCTAssertTrue(TrioPlusSensorModel.ottaiGlobal.capabilities.reading.isHardwareVerified)
+        XCTAssertTrue(TrioPlusSensorModel.sibionicsGS1CN.capabilities.reading.isHardwareVerified)
+        XCTAssertFalse(TrioPlusSensorModel.ottaiCN.capabilities.reading.isHardwareVerified)
+        XCTAssertFalse(TrioPlusSensorModel.aidex.capabilities.reading.isHardwareVerified)
+        for model in TrioPlusSensorModel.allCases {
             XCTAssertFalse(model.capabilities.activation.isHardwareVerified, "activation of \(model) is not verified in Trio++")
             XCTAssertFalse(model.capabilities.history.isHardwareVerified)
         }
     }
 
     func testWarmupIsNeverShorterThanOneHour() {
-        for model in CGMModel.allCases { XCTAssertGreaterThanOrEqual(model.capabilities.warmup, 3600) }
+        for model in TrioPlusSensorModel.allCases { XCTAssertGreaterThanOrEqual(model.capabilities.warmup, 3600) }
     }
 }
 
