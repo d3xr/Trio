@@ -2332,8 +2332,8 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
     /// Explicit user action only. A remaining durable intent is reconciled using reads;
     /// reconnect, restart and app upgrade never submit a second write.
     func extendActiveSensorLifetime() {
-        // Trio++: an active sensor's lifetime is never rewritten.
-        guard TrioPlusDriverPolicy.allowsLifetimeOverride else {
+        // Trio++: an active sensor's lifetime is rewritten only inside a simulated lifetime experiment.
+        guard TrioPlusDriverPolicy.allowsLifetimeOverride, trioPlusTransportIsSimulated else {
             OttaiRegistry.saveLifetimeStatus(sensorId, TrioPlusDriverPolicy.lifetimeOverrideRefusal); return
         }
         workQueue.async { [weak self] in self?.beginActiveLifetimeOperation() }
@@ -2443,6 +2443,11 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
                   let encrypted = OttaiCrypto.encryptPayload(longToBytesLE(transaction.targetMs / 1000), sessionKeyHex: sessionKeyHex) else {
                 failLifetimeOperation("The lifetime characteristic or authenticated encryption is unavailable. No activation was sent."); return
             }
+            // Trio++: a duration above the manufacturer-rated value is written only to a simulated transport.
+            let trioPlusRatedMs = OttaiConstants.expectedLifetimeMs(cloudActiveExpireMs: materials.activeExpireTimeMs, acceptedMaxActiveMs: 0)
+            guard transaction.targetMs <= trioPlusRatedMs || (TrioPlusDriverPolicy.allowsLifetimeOverride && trioPlusTransportIsSimulated) else {
+                failLifetimeOperation(TrioPlusDriverPolicy.lifetimeOverrideRefusal); return
+            }
             if transaction.mode == .extendActive {
                 let originalStart = effectiveActiveTimeMs()
                 guard originalStart <= 0 || nowMs() - originalStart < transaction.targetMs else {
@@ -2483,6 +2488,15 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
     private func interruptLifetimeOperation() {
         guard lifetimeTransaction != nil else { return }
         failLifetimeOperation("The connection ended before lifetime verification. Reconnect and read the result; no request will be replayed automatically.")
+    }
+
+    /// Trio++: true only for the Linux GATT simulation or the owner's Debug transport seam.
+    private var trioPlusTransportIsSimulated: Bool {
+        #if DEBUG
+        return LifetimeExperiment.transportIsSimulated(testSeamInstalled: lifetimeTestWrite != nil)
+        #else
+        return false
+        #endif
     }
 
     private func charIsReadable(_ uuid: String) -> Bool {

@@ -51,6 +51,8 @@ let package = Package(
             ]
         ),
         .testTarget(name: "TrioPlusCGMCoreTests", dependencies: ["TrioPlusCGMCore"]),
-        .testTarget(name: "XDripDriversTests", dependencies: ["XDripDrivers", "TrioPlusCGMCore"] + shimDependencies)
+        .testTarget(name: "XDripDriversTests", dependencies: ["XDripDrivers", "TrioPlusCGMCore"] + shimDependencies),
+        // Simulation-only: opens LifetimeExperiment per test; virtual clock, simulated transport, synthetic data.
+        .testTarget(name: "LifetimeExperimentTests", dependencies: ["XDripDrivers", "TrioPlusCGMCore"] + shimDependencies)
     ]
 )

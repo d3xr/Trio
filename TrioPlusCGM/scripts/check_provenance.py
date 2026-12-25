@@ -14,15 +14,20 @@ MANIFEST = os.path.join(ROOT, 'PROVENANCE.json')
 
 PATCHED = {
     'Generic/BluetoothTransmitter.swift': '@objc removed from prepareForRelease (no selector use; Linux build)',
-    'Sibionics/GS1Session.swift': 'GS1Native import made optional; extended (post-14-day) publication disabled by TrioPlusDriverPolicy',
-    'Ottai/CGMOttaiTransmitter.swift': 'active-sensor lifetime rewrite refused; manufacturer cloud upload disabled (TrioPlusDriverPolicy)',
-    'Ottai/Core/OttaiConstants.swift': 'activation requests only the manufacturer-rated lifetime (TrioPlusDriverPolicy)',
+    'Sibionics/GS1Session.swift': 'GS1Native import made optional; extended (post-14-day) consent only inside a simulated LifetimeExperiment (TrioPlusDriverPolicy)',
+    'Ottai/CGMOttaiTransmitter.swift': 'lifetime above the rated value written only inside a simulated LifetimeExperiment; manufacturer cloud upload disabled (TrioPlusDriverPolicy)',
+    'Ottai/Core/OttaiConstants.swift': 'activation requests only the manufacturer-rated lifetime outside a simulated LifetimeExperiment (TrioPlusDriverPolicy)',
     'Aidex/CGMAidexTransmitter.swift': 'CLEAR_STORAGE/DELETE_BOND commands disabled (TrioPlusDriverPolicy)',
 }
 REMOVED = {
     'Generic/CGMTransmitter.swift': 'replaced by Compat/XDripCompat.swift (trimmed to the three imported families)',
     'Generic/CGMSensorType.swift': 'not used by Trio++',
     'Generic/TransmitterBatteryInfo.swift': 'replaced by Compat/XDripCompat.swift (UI text removed)',
+}
+# Declarations extracted verbatim from a larger xDrip file: (source, first line, last line, prefix).
+EXTRACTED = {
+    'UIPolicy/OttaiNewSensorPreparationPolicy.swift': (
+        'xDrip/SwiftUIViews/BluetoothPeripherals/BluetoothPeripheralDetailState.swift', 3166, 3174, 'import Foundation\n\n'),
 }
 SOURCES = {
     'Generic/BluetoothTransmitter.swift': 'xDrip/BluetoothTransmitter/Generic/BluetoothTransmitter.swift',
@@ -58,7 +63,14 @@ def main():
     for rel in current:
         entry = previous.get(rel)
         src = entry['source'] if entry else source_for(rel)
-        if args.source:
+        if rel in EXTRACTED:
+            src_file, first, last, prefix = EXTRACTED[rel]
+            src = f'{src_file}#L{first}-L{last}'
+        if args.source and rel in EXTRACTED:
+            lines = open(os.path.join(args.source, src_file), encoding='utf-8').read().split('\n')
+            text = prefix + '\n'.join(lines[first - 1:last]) + '\n'
+            source_sha = hashlib.sha256(text.encode()).hexdigest()
+        elif args.source:
             source_sha = sha(os.path.join(args.source, src))
         elif entry:
             source_sha = entry['sha256']

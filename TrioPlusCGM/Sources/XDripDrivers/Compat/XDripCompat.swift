@@ -162,6 +162,9 @@ enum CGMTransmitterType: String, CaseIterable {
     case sibionicsCN = "Sibionics GS1 CN (14-day)"
 
     func detailedDescription() -> String { rawValue }
+
+    /// xDrip4iOS 7.2.1: none of these sensors use the generic manual start/stop actions.
+    func allowManualSensorStart() -> Bool { false }
 }
 
 /// Battery information as passed through `cgmTransmitterInfoReceived`.
