@@ -413,6 +413,17 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
     // Display-only hint for pump UIs; Trio doesn't report one.
     var automatedTreatmentState: AutomatedTreatmentState? { nil }
 
+    static func walnutBasalProfile(from schedule: LoopKit.BasalRateSchedule) -> [BasalProfileEntry] {
+        schedule.items.map { item in
+            let minutes = Int(item.startTime / 60)
+            return BasalProfileEntry(
+                start: String(format: "%02d:%02d:00", minutes / 60, minutes % 60),
+                minutes: minutes,
+                rate: Decimal(item.value)
+            )
+        }
+    }
+
     func pumpManager(
         _ manager: LoopKit.PumpManager,
         didRequestBasalRateScheduleChange schedule: LoopKit.BasalRateSchedule,
@@ -436,14 +447,7 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
             return
         }
 
-        let profile = items.map { item in
-            let minutes = Int(item.startTime / 60)
-            return BasalProfileEntry(
-                start: String(format: "%02d:%02d:00", minutes / 60, minutes % 60),
-                minutes: minutes,
-                rate: Decimal(item.value)
-            )
-        }
+        let profile = Self.walnutBasalProfile(from: schedule)
         guard let profiles = resolver?.resolve(TherapyProfileManager.self) else {
             completion(TherapyProfileError.storageFailed)
             return

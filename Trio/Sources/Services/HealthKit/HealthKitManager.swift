@@ -766,6 +766,10 @@ final class HealthSyncVersionStore {
 
     private let defaults: UserDefaults
     private let defaultsKey = "Trio.HealthKit.InsulinSyncVersions"
+    // The empty key cannot be a pump event identifier. It retains the highest
+    // prior reservation when the bounded dictionary rolls over.
+    private static let floorKey = ""
+    static let batchLimit = 512
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -782,18 +786,19 @@ final class HealthSyncVersionStore {
         defer { Self.reservationLock.unlock() }
 
         var versions = (defaults.object(forKey: defaultsKey) as? [String: Int]) ?? [:]
-        let reserved: Int
-        if let lastReserved = versions[id] {
-            reserved = max(lastReserved + 1, minimum)
-        } else {
-            reserved = max(minimum, 3)
+        // A late correction may refer to any earlier batch. Retain the upper
+        // bound in the same defaults transaction as the first new reservation.
+        if versions.count >= Self.batchLimit {
+            versions = [Self.floorKey: versions.values.max() ?? 2]
         }
+        let previous = max(versions[id] ?? 2, versions[Self.floorKey] ?? 2)
+        let reserved = max(previous + 1, minimum)
         versions[id] = reserved
         defaults.set(versions, forKey: defaultsKey)
         return reserved
     }
 
-    /// Highest version reserved for `id`, if any.
+    /// Reservation for `id` in the current batch, if present.
     func reservedVersion(for id: String) -> Int? {
         Self.reservationLock.lock()
         defer { Self.reservationLock.unlock() }
