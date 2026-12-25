@@ -15,27 +15,36 @@ extension TrioPlusCGMManager: CGMManagerUI {
                                            colorPalette _: LoopUIColorPalette, allowDebugFeatures _: Bool,
                                            prefersToSkipUserInteraction _: Bool) -> SetupUIResult<CGMManagerViewController, CGMManagerUI>
     {
-        let nav = TrioPlusCGMNavigationController()
-        let setup = TrioPlusSetupModel(managerType: self)
-        setup.onFinish = { [weak nav] manager in
-            guard let nav else { return }
-            nav.cgmManagerOnboardingDelegate?.cgmManagerOnboarding(didCreateCGMManager: manager)
-            nav.cgmManagerOnboardingDelegate?.cgmManagerOnboarding(didOnboardCGMManager: manager)
-            nav.completionDelegate?.completionNotifyingDidComplete(nav)
+        // LoopKit calls this from the main thread; its onboarding/completion delegates are @MainActor.
+        MainActor.assumeIsolated {
+            let nav = TrioPlusCGMNavigationController()
+            let setup = TrioPlusSetupModel(managerType: self)
+            setup.onFinish = { [weak nav] manager in
+                guard let nav else { return }
+                nav.cgmManagerOnboardingDelegate?.cgmManagerOnboarding(didCreateCGMManager: manager)
+                nav.cgmManagerOnboardingDelegate?.cgmManagerOnboarding(didOnboardCGMManager: manager)
+                nav.completionDelegate?.completionNotifyingDidComplete(nav)
+            }
+            setup.onCancel = { [weak nav] in guard let nav else { return }; nav.completionDelegate?.completionNotifyingDidComplete(nav) }
+            nav.setViewControllers([UIHostingController(rootView: TrioPlusSetupView(model: setup))], animated: false)
+            return .userInteractionRequired(nav)
         }
-        setup.onCancel = { [weak nav] in guard let nav else { return }; nav.completionDelegate?.completionNotifyingDidComplete(nav) }
-        nav.setViewControllers([UIHostingController(rootView: TrioPlusSetupView(model: setup))], animated: false)
-        return .userInteractionRequired(nav)
     }
 
     public func settingsViewController(bluetoothProvider _: BluetoothProvider, displayGlucosePreference: DisplayGlucosePreference,
                                        colorPalette _: LoopUIColorPalette, allowDebugFeatures _: Bool) -> CGMManagerViewController
     {
-        let nav = TrioPlusCGMNavigationController()
-        let model = TrioPlusSettingsModel(manager: self)
-        model.onDone = { [weak nav] in guard let nav else { return }; nav.completionDelegate?.completionNotifyingDidComplete(nav) }
-        nav.setViewControllers([UIHostingController(rootView: TrioPlusSettingsView(model: model).environmentObject(displayGlucosePreference))], animated: false)
-        return nav
+        MainActor.assumeIsolated {
+            let nav = TrioPlusCGMNavigationController()
+            let model = TrioPlusSettingsModel(manager: self)
+            model.onDone = { [weak nav, weak model] in
+                model?.stopUpdates()
+                guard let nav else { return }
+                nav.completionDelegate?.completionNotifyingDidComplete(nav)
+            }
+            nav.setViewControllers([UIHostingController(rootView: TrioPlusSettingsView(model: model).environmentObject(displayGlucosePreference))], animated: false)
+            return nav
+        }
     }
 
     public var cgmStatusHighlight: DeviceStatusHighlight? {
@@ -78,6 +87,7 @@ struct TrioPlusProgress: DeviceLifecycleProgress {
     let progressState: DeviceLifecycleProgressState
 }
 
+@MainActor
 final class TrioPlusCGMNavigationController: UINavigationController, CGMManagerOnboarding, CompletionNotifying {
     weak var cgmManagerOnboardingDelegate: CGMManagerOnboardingDelegate?
     weak var completionDelegate: CompletionDelegate?
@@ -85,6 +95,7 @@ final class TrioPlusCGMNavigationController: UINavigationController, CGMManagerO
 
 // MARK: - setup
 
+@MainActor
 final class TrioPlusSetupModel: ObservableObject {
     let managerType: TrioPlusCGMManager.Type
     var models: [TrioPlusSensorModel] { TrioPlusSensorModel.allCases.filter { $0.family == managerType.family } }
@@ -130,7 +141,7 @@ final class TrioPlusSetupModel: ObservableObject {
         busy = true
         DispatchQueue.global(qos: .userInitiated).async {
             let text = work()
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 self.busy = false
                 self.message = text
                 self.signedIn = OttaiAccountService.isSignedIn
@@ -157,7 +168,7 @@ final class TrioPlusSetupModel: ObservableObject {
         busy = true
         DispatchQueue.global(qos: .userInitiated).async {
             let id = OttaiAccountService.requestChinaSMS(phone: phone)
-            DispatchQueue.main.async { self.busy = false; self.smsRequestId = id; self.message = id == nil ? OttaiAccountService.lastError : "SMS sent" }
+            Task { @MainActor in self.busy = false; self.smsRequestId = id; self.message = id == nil ? OttaiAccountService.lastError : "SMS sent" }
         }
     }
 
@@ -180,7 +191,7 @@ final class TrioPlusSetupModel: ObservableObject {
     func selectGS1(_ id: UUID) {
         gs1Selected = id
         finder.readMAC(of: id) { [weak self] mac in
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 if let mac, self?.secondary.isEmpty == true { self?.secondary = mac }
             }
         }
@@ -272,6 +283,7 @@ struct TrioPlusSetupView: View {
 
 // MARK: - settings
 
+@MainActor
 final class TrioPlusSettingsModel: ObservableObject {
     let manager: TrioPlusCGMManager
     @Published private(set) var refresh = 0
@@ -283,10 +295,13 @@ final class TrioPlusSettingsModel: ObservableObject {
     init(manager: TrioPlusCGMManager) {
         self.manager = manager
         manager.onChange = { [weak self] in self?.refresh += 1 }
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refresh += 1 }
+        // Scheduled on the main run loop; refreshes ages and countdowns.
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh += 1 }
+        }
     }
 
-    deinit { timer?.invalidate() }
+    func stopUpdates() { timer?.invalidate(); timer = nil }
 
     var controller: SourceController { manager.controller }
     var state: SourceState { controller.state }
