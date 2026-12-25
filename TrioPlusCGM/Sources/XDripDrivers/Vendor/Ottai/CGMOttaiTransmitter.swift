@@ -223,6 +223,8 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
     private var lifetimeReadOwner: String?
     private var lifetimeReadsBlocked = false
     private var commandReadOutstanding = false
+    /// Trio++: observes lifetime transaction progress (called on the driver queue). Read-only.
+    var trioPlusLifetimeProgress: ((OttaiLifetimeProgress) -> Void)?
     #if DEBUG
     var lifetimeTestRead: ((String) -> Void)?
     var lifetimeTestWrite: ((String, [UInt8]) -> Bool)?
@@ -1003,6 +1005,7 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
             guard lifetimeContextIsCurrent() else { failLifetimeOperation("The account, sensor or Bluetooth session changed."); return }
             let effect = transaction.acknowledged()
             lifetimeTransaction = transaction
+            if effect == .readDuration { trioPlusLifetimeProgress?(.acknowledged(mode: transaction.mode)) }
             runLifetimeEffect(effect)
             return
         }
@@ -2412,6 +2415,7 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
             guard lifetimeContextIsCurrent() else { failLifetimeOperation("The activation session changed during read-back."); return }
             lifetimeTransaction = nil
             adoptActivatedMaxActive(duration, evidence: .sensorReadback)
+            trioPlusLifetimeProgress?(.verified(mode: .activation, durationMs: duration, wrote: true))
             if actStep == .globalM8 {
                 globalActivationWriteIndex += 1
                 writeGlobalActivationStep()
@@ -2422,6 +2426,7 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
             lifetimeTransaction = nil
             adoptActivatedMaxActive(duration, evidence: .sensorReadback)
             OttaiRegistry.clearLifetimeIntent(sensorId)
+            trioPlusLifetimeProgress?(.verified(mode: transaction.mode, durationMs: duration, wrote: wrote))
             let days = duration / 86_400_000
             OttaiRegistry.saveLifetimeStatus(sensorId, "Lifetime parameter read from the active sensor: \(days) days total from its original start. \(wrote ? "Requested parameter confirmed." : "Read-only check completed.") Actual operation beyond the original expiry is unverified.")
             return
@@ -2459,6 +2464,7 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
                 guard OttaiRegistry.saveLifetimeIntent(intent) else { failLifetimeOperation("Could not save the lifetime request. No write was sent."); return }
             }
             lifetimeTransaction?.writeIssued()
+            trioPlusLifetimeProgress?(.sent(mode: transaction.mode, targetMs: transaction.targetMs))
             guard writeChar(OttaiConstants.charMaxActiveTime, encrypted) else {
                 failLifetimeOperation("The lifetime write could not be submitted. Reconnect and read its result."); return
             }
@@ -2477,6 +2483,7 @@ final class CGMOttaiTransmitter: BluetoothTransmitter, CGMTransmitter {
 
     private func failLifetimeOperation(_ message: String) {
         let activation = lifetimeTransaction?.mode == .activation
+        trioPlusLifetimeProgress?(.failed(mode: lifetimeTransaction?.mode, message: message))
         lifetimeTransaction = nil
         lifetimeReadOwner = nil
         // Late ATT replies in this connection must not satisfy another operation.

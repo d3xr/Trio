@@ -15,7 +15,7 @@ MANIFEST = os.path.join(ROOT, 'PROVENANCE.json')
 PATCHED = {
     'Generic/BluetoothTransmitter.swift': '@objc removed from prepareForRelease (no selector use; Linux build)',
     'Sibionics/GS1Session.swift': 'GS1Native import made optional; extended (post-14-day) consent only inside a simulated LifetimeExperiment (TrioPlusDriverPolicy)',
-    'Ottai/CGMOttaiTransmitter.swift': 'lifetime above the rated value written only inside a simulated LifetimeExperiment; manufacturer cloud upload disabled (TrioPlusDriverPolicy)',
+    'Ottai/CGMOttaiTransmitter.swift': 'lifetime above the rated value written only inside a simulated LifetimeExperiment; manufacturer cloud upload disabled (TrioPlusDriverPolicy); read-only trioPlusLifetimeProgress observer',
     'Ottai/Core/OttaiConstants.swift': 'activation requests only the manufacturer-rated lifetime outside a simulated LifetimeExperiment (TrioPlusDriverPolicy)',
     'Aidex/CGMAidexTransmitter.swift': 'CLEAR_STORAGE/DELETE_BOND commands disabled (TrioPlusDriverPolicy)',
 }

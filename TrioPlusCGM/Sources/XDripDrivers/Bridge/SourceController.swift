@@ -17,6 +17,8 @@ public struct SourceState: Codable, Equatable, Sendable {
     public var gs1StartAuthorized = false
     public var lastGap: Date?
     public var counters = Counters()
+    /// Lifetime parameter and (simulation only) extension record. Optional for older saved states.
+    public var lifetime: LifetimeState?
 
     public struct LatestReading: Codable, Equatable, Sendable {
         public var date: Date
@@ -66,6 +68,11 @@ public final class SourceController {
     {
         var restored = state
         restored.session.restoreAfterRelaunch()
+        // A simulation record never survives into a session where the experiment is closed,
+        // including restore from a backup, a cache or a switch back to this source.
+        if !LifetimeExperiment.isOpen { restored.lifetime = restored.lifetime?.strippingSimulation() }
+        // A write that was in flight when the app stopped can only be resolved by a later read.
+        restored.lifetime?.markUncertainAfterRestart()
         self.state = restored
         self.now = now
         self.makeBridge = makeBridge
@@ -120,8 +127,66 @@ public final class SourceController {
         }
         state.session.lastCommand = command
         log("Activation requested by user")
+        beginActivationLifetimeRecord()
         changed()
         return true
+    }
+
+    /// Simulation only: in xDrip+ an Ottai activation first requests 30 days total
+    /// (falling back to lower candidates on an ATT refusal). Outside the experiment the
+    /// driver writes only the manufacturer value and no record is kept.
+    func beginActivationLifetimeRecord() {
+        guard LifetimeExperiment.isOpen, model == .ottaiCN || model == .ottaiGlobal else { return }
+        var lifetime = state.lifetime ?? LifetimeState()
+        lifetime.begin(LifetimeExtensionRecord(kind: .activationRequest, target: TimeInterval(OttaiConstants.extendedLifetimeMs) / 1000,
+                                               originalLifetime: model.capabilities.ratedLifetime, sessionStart: now(),
+                                               requestedAt: now(), isSimulation: true))
+        state.lifetime = lifetime
+        log("SIMULATION: activation lifetime request recorded")
+    }
+
+    // MARK: - lifetime experiment (simulation only)
+
+    /// Starts the xDrip+ lifetime experiment for this model. Internal: reachable only from the
+    /// simulation test target. Returns false (and records nothing) unless LifetimeExperiment is
+    /// open. Ottai: 30 days total on the active sensor. GS1: continued reading after 14 days.
+    func requestLifetimeExtension() -> Bool {
+        guard LifetimeExperiment.isOpen, let start = state.session.sensorStart, let bridge else { return false }
+        let kind: LifetimeExtensionKind
+        let target: TimeInterval
+        switch model {
+        case .ottaiCN, .ottaiGlobal:
+            kind = .activeRewrite
+            target = TimeInterval(OttaiConstants.extendedLifetimeMs) / 1000
+        case .sibionicsGS1CN:
+            kind = .continuedReading
+            target = GS1Policy.extendedLifetime
+        case .aidex:
+            return false
+        }
+        if let existing = state.lifetime?.extensionRecord, existing.isOpen, existing.stage != .uncertain { return false }
+        // An uncertain earlier request is resolved by the driver's read-only reconciliation;
+        // the record keeps its original request time so the history is not rewritten.
+        var record = state.lifetime?.extensionRecord.flatMap { $0.stage == .uncertain ? $0 : nil }
+            ?? LifetimeExtensionRecord(kind: kind, target: target, originalLifetime: state.session.lifetime,
+                                       sessionStart: start, requestedAt: now(), isSimulation: true)
+        guard bridge.requestLifetimeExtension(true) else { return false }
+        if kind == .continuedReading { record.markLocalConsent(at: now()) }
+        var lifetime = state.lifetime ?? LifetimeState()
+        lifetime.begin(record)
+        state.lifetime = lifetime
+        log("SIMULATION: lifetime experiment requested (\(kind.rawValue))")
+        changed()
+        return true
+    }
+
+    /// GS1: withdraws the local continued-reading consent.
+    func cancelLifetimeExtension() {
+        guard state.lifetime?.extensionRecord != nil else { return }
+        _ = bridge?.requestLifetimeExtension(false)
+        let date = now()
+        state.lifetime?.update { $0.fail(at: date, detail: "Withdrawn by user") }
+        changed()
     }
 
     /// GS1 only: the user accepts that the first history request may start an unused sensor.
@@ -152,6 +217,15 @@ public final class SourceController {
 
     /// Called every minute by the host and on BLE heartbeats.
     public func tick() {
+        let date = now(), status = driverStatus
+        var stale = false
+        state.lifetime?.update { record in
+            if record.kind != .continuedReading { stale = record.resolveStale(at: date, driverStatus: status) }
+        }
+        if stale, let record = state.lifetime?.extensionRecord {
+            log("SIMULATION: lifetime request \(record.stage.rawValue) without a driver result")
+            changed()
+        }
         switch supervisor.tick(now: now()) {
         case .none: break
         case let .reportSignalLoss(since):
@@ -174,6 +248,9 @@ public final class SourceController {
         let date = now()
         switch event {
         case let .readings(readings):
+            state.lifetime?.update { record in
+                for reading in readings where reading.mgdl > 0 { record.observeSample(at: reading.date) }
+            }
             let result = gate.evaluate(readings, now: date) { [state] in state.session.lifecycle(at: $0) }
             state.lastDeliveredDate = gate.lastDeliveredDate
             state.counters.accepted += result.accepted.count
@@ -202,6 +279,7 @@ public final class SourceController {
                 log("Sensor start \(Self.time(start))\(confirmed ? " (confirmed by sensor)" : " (reported)")")
             }
             state.session.sensorStart = start
+            state.lifetime?.update { $0.adoptSessionStart(start) }
             state.session.sensorStartConfirmed = state.session.sensorStartConfirmed || confirmed
             state.session.observedAt = date
             let inWarmup = date < start.addingTimeInterval(state.session.warmup)
@@ -219,11 +297,27 @@ public final class SourceController {
             // from an earlier xDrip+ override, so Trio++ keeps the rated lifetime as the limit.
             let rated = model.capabilities.ratedLifetime
             state.session.reportedLifetime = model == .aidex ? lifetime : min(lifetime, rated)
+        case let .lifetimeParameter(value, source):
+            guard value > 0 else { break }
+            var lifetime = state.lifetime ?? LifetimeState()
+            if lifetime.parameter?.value != value || lifetime.parameter?.source != source {
+                log("Lifetime parameter: \(Int(value / 86400)) d (\(source.rawValue))")
+            }
+            lifetime.parameter = LifetimeParameter(value: value, source: source, observedAt: date)
+            state.lifetime = lifetime
+        case let .lifetimeProgress(progress):
+            guard LifetimeExperiment.isOpen, state.lifetime?.extensionRecord != nil else {
+                log("Ignored lifetime progress outside a simulation experiment")
+                break
+            }
+            state.lifetime?.update { $0.apply(progress, at: date) }
+            log("SIMULATION: lifetime \(state.lifetime?.extensionRecord?.stage.rawValue ?? "")")
         case let .warmup(warmup):
             state.session.reportedWarmup = warmup
         case let .batteryPercent(percent):
             state.batteryPercent = percent
         case let .sensorState(observed):
+            if observed == .ended || observed == .expired { state.lifetime?.update { $0.observeEnded(at: date) } }
             if observed != .unknown || state.session.observedState == .notActivated {
                 state.session.observedState = observed
                 state.session.observedAt = date

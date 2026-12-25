@@ -122,8 +122,8 @@
       "path": "Ottai/CGMOttaiTransmitter.swift",
       "source": "xDrip/BluetoothTransmitter/CGM/Ottai/CGMOttaiTransmitter.swift",
       "sha256": "74d7c6577fc6b85bdafc9458ee9bc7504b1673cecac84fbc5c46b5e4aecab45f",
-      "patched": "lifetime above the rated value written only inside a simulated LifetimeExperiment; manufacturer cloud upload disabled (TrioPlusDriverPolicy)",
-      "currentSha256": "6098e9dd3612c2a1275662abbdd60c7e27c5196398db8051202fa15a3052d511"
+      "patched": "lifetime above the rated value written only inside a simulated LifetimeExperiment; manufacturer cloud upload disabled (TrioPlusDriverPolicy); read-only trioPlusLifetimeProgress observer",
+      "currentSha256": "b023fa27bbca3f93c88b394a43da59066be05f8d7731ac5c948f4cdef18e1a47"
     },
     {
       "path": "Ottai/Core/OttaiAccountSensors.swift",

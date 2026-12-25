@@ -14,6 +14,10 @@ public enum DriverEvent: Equatable, Sendable {
     /// (Ottai: two agreeing anchors; GS1: contiguous history; AiDex: sensor start time).
     case sensorStart(Date, confirmed: Bool)
     case lifetime(TimeInterval)
+    /// The lifetime parameter as reported by the sensor or cloud, unclamped, with its source. Display only.
+    case lifetimeParameter(TimeInterval, LifetimeParameterSource)
+    /// Progress of a lifetime transaction (only ever produced inside a simulated LifetimeExperiment).
+    case lifetimeProgress(LifetimeTransportProgress)
     case warmup(TimeInterval)
     case batteryPercent(Int)
     case sensorState(ObservedSensorState)
@@ -85,8 +89,14 @@ public final class XDripDriverBridge: NSObject {
         let address = bluetoothIdentifier?.uuidString
         switch model {
         case .ottaiCN, .ottaiGlobal:
-            transmitter = CGMOttaiTransmitter(address: address, name: nil, sensorId: identity.primary,
-                                              bluetoothTransmitterDelegate: self, cGMTransmitterDelegate: self)
+            let ottai = CGMOttaiTransmitter(address: address, name: nil, sensorId: identity.primary,
+                                            bluetoothTransmitterDelegate: self, cGMTransmitterDelegate: self)
+            ottai.trioPlusLifetimeProgress = { [weak self] progress in
+                guard let self else { return }
+                self.report(.lifetimeProgress(progress.transport))
+                if case .verified = progress { DispatchQueue.main.async { [weak self] in self?.refreshLifetime() } }
+            }
+            transmitter = ottai
         case .sibionicsGS1CN:
             guard GS1EngineFallbackFactory.isNativeAvailable || GS1EngineAvailability.testEngineInstalled else {
                 throw DriverStartError.unavailable("GS1Native calculation library is not part of this build")
@@ -133,6 +143,30 @@ public final class XDripDriverBridge: NSObject {
         }
     }
 
+    /// Simulation-only: asks the driver for the xDrip+ lifetime experiment of this model.
+    /// Ottai: request 30 days total on the active sensor. GS1: allow continued reading after
+    /// 14 days (local consent; nothing is sent to the sensor). The driver itself refuses
+    /// unless LifetimeExperiment is open and its transport is simulated.
+    func requestLifetimeExtension(_ enabled: Bool = true) -> Bool {
+        guard LifetimeExperiment.isOpen else { return false }
+        switch model {
+        case .ottaiCN, .ottaiGlobal:
+            guard enabled, let ottai = transmitter as? CGMOttaiTransmitter else { return false }
+            ottai.extendActiveSensorLifetime()
+            return true
+        case .sibionicsGS1CN:
+            guard let gs1 = transmitter as? CGMSibionicsTransmitter else { return false }
+            gs1.setExtendedReadingEnabled(enabled)
+            refreshLifetime()
+            return true
+        case .aidex:
+            return false
+        }
+    }
+
+    var ottaiTransmitterForTesting: CGMOttaiTransmitter? { transmitter as? CGMOttaiTransmitter }
+    var gs1TransmitterForTesting: CGMSibionicsTransmitter? { transmitter as? CGMSibionicsTransmitter }
+
     /// Ottai: last status line saved by the activation/lifetime flows.
     public var driverStatus: String? {
         switch model {
@@ -154,6 +188,24 @@ public final class XDripDriverBridge: NSObject {
             lastReportedLifetime = lifetime
             report(.lifetime(lifetime))
         }
+        if let parameter = ottaiLifetimeParameter(), lastReportedParameter.map({ $0 != parameter }) ?? true {
+            lastReportedParameter = parameter
+            report(.lifetimeParameter(parameter.0, parameter.1))
+        }
+    }
+
+    private var lastReportedParameter: (TimeInterval, LifetimeParameterSource)?
+
+    /// Ottai keeps the sensor read-back (with evidence) apart from the cloud material.
+    private func ottaiLifetimeParameter() -> (TimeInterval, LifetimeParameterSource)? {
+        guard model == .ottaiCN || model == .ottaiGlobal else { return nil }
+        let id = OttaiConstants.canonicalSensorId(identity.primary)
+        let accepted = OttaiConstants.sanitizeActiveExpireMs(OttaiRegistry.loadAcceptedMaxActive(id))
+        if accepted > 0, OttaiRegistry.lifetimeEvidence(id) == .sensorReadback {
+            return (TimeInterval(accepted) / 1000, .sensorReadback)
+        }
+        let cloud = OttaiConstants.sanitizeActiveExpireMs(OttaiRegistry.loadMaterials(sensorId: id).activeExpireTimeMs)
+        return cloud > 0 ? (TimeInterval(cloud) / 1000, .cloud) : nil
     }
 }
 
@@ -230,7 +282,9 @@ extension XDripDriverBridge: CGMAidexTransmitterDelegate {
         report(.sensorStart(Date(timeIntervalSince1970: Double(sensorStartTimeMs) / 1000), confirmed: true))
     }
     func received(wearDays: Int, from cGMAidexTransmitter: CGMAidexTransmitter) {
-        if wearDays > 0 { report(.lifetime(Double(wearDays) * 86400)) }
+        guard wearDays > 0 else { return }
+        report(.lifetime(Double(wearDays) * 86400))
+        report(.lifetimeParameter(Double(wearDays) * 86400, .sensorReport))
     }
     func received(batteryMillivolts: Int, from cGMAidexTransmitter: CGMAidexTransmitter) {}
     func aidexNeedsPairing(from cGMAidexTransmitter: CGMAidexTransmitter) {
