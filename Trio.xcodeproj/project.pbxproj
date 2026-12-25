@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A7C9000000000000000000B1 /* TrioPlusCGMCore in Frameworks */ = {isa = PBXBuildFile; productRef = A7C9000000000000000000B2 /* TrioPlusCGMCore */; };
+		A7C9000000000000000000B3 /* XDripDrivers in Frameworks */ = {isa = PBXBuildFile; productRef = A7C9000000000000000000B4 /* XDripDrivers */; };
+		A7C9000000000000000000C1 /* TrioPlusCGMManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C9000000000000000000C2 /* TrioPlusCGMManager.swift */; };
+		A7C9000000000000000000C3 /* TrioPlusCGMManager+UI.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C9000000000000000000C4 /* TrioPlusCGMManager+UI.swift */; };
 		026A55BD7F7D37B41FE50ED3 /* WalnutPumpViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F7A65DAD9DF50D2C6DD6540 /* WalnutPumpViewModel.swift */; };
 		168DD78DC000E637DE0AE3EA /* WalnutCommandTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8DA6B32ADE0E51724F3EDB0 /* WalnutCommandTransport.swift */; };
 		1DA41BD9A294A54CF2FB1994 /* WalnutHistoryViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8357535A5E5F23EE4A67C5D /* WalnutHistoryViewController.swift */; };
@@ -251,6 +255,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A7C9000000000000000000C2 /* TrioPlusCGMManager.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "TrioPlusCGMManager.swift"; sourceTree = "<group>"; };
+		A7C9000000000000000000C4 /* TrioPlusCGMManager+UI.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "TrioPlusCGMManager+UI.swift"; sourceTree = "<group>"; };
 		20E5019DD1438E9AF5365CE6 /* WalnutPumpManager.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WalnutPumpManager.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B02 /* WalnutBenchSession.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WalnutBenchSession.swift; sourceTree = "<group>"; };
 		3B3F9D13F4A86E0BEC86E8A1 /* WalnutTableViewController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WalnutTableViewController.swift; sourceTree = "<group>"; };
@@ -481,6 +487,8 @@
 				3E54EF2C2E476DA40006F54D /* MedtrumKit.framework in Frameworks */,
 				4649BEBA68469367D873890B /* WalnutState in Frameworks */,
 				AF6C511D7F38D698E67CE6A5 /* WalnutProtocol in Frameworks */,
+				A7C9000000000000000000B1 /* TrioPlusCGMCore in Frameworks */,
+				A7C9000000000000000000B3 /* XDripDrivers in Frameworks */,
 				1A2FA9422EC8F83000DF080F /* TandemKit.framework in Frameworks */,
 				3B4BA7902D8DC0EC0069D5B8 /* TidepoolServiceKitUI.framework in Frameworks */,
 				FD68FB4294135040E1542686 /* G6SensorKit.framework in Frameworks */,
@@ -555,6 +563,16 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		A7C9000000000000000000A2 /* TrioPlusCGMAdapter */ = {
+			isa = PBXGroup;
+			children = (
+				A7C9000000000000000000C2 /* TrioPlusCGMManager.swift */,
+				A7C9000000000000000000C4 /* TrioPlusCGMManager+UI.swift */,
+			);
+			name = TrioPlusCGMAdapter;
+			path = TrioPlusCGM/Adapter;
+			sourceTree = "<group>";
+		};
 		4512DA224DCCD47E17B6A39B /* WalnutIntegration */ = {
 			isa = PBXGroup;
 			children = (
@@ -655,6 +673,7 @@
 			isa = PBXGroup;
 			children = (
 				4512DA224DCCD47E17B6A39B /* WalnutIntegration */,
+				A7C9000000000000000000A2 /* TrioPlusCGMAdapter */,
 				AC0F1A2B3C4D5E6F70819202 /* InMemoryGlucoseValue.swift */,
 				AC0F1A2B3C4D5E6F70819204 /* UnscentedKalmanFilter.swift */,
 				AC0F1A2B3C4D5E6F70819205 /* GlucoseBucketing.swift */,
@@ -722,6 +741,8 @@
 			name = Trio;
 			packageProductDependencies = (
 				A39E4FDA4662ECAAACD1CF5B /* WalnutProtocol */,
+				A7C9000000000000000000B2 /* TrioPlusCGMCore */,
+				A7C9000000000000000000B4 /* XDripDrivers */,
 				58F9A04A2A1B30E266E8A39F /* WalnutState */,
 				3811DE0F25C9D37700A708ED /* Swinject */,
 				38B17B6525DD90E0005CAE3D /* SwiftDate */,
@@ -910,6 +931,7 @@
 			mainGroup = 388E594F25AD948C0019842D;
 			packageReferences = (
 				60D20EBBFB9ABAF63584ACD9 /* XCLocalSwiftPackageReference "Walnut" */,
+				A7C9000000000000000000A1 /* XCLocalSwiftPackageReference "TrioPlusCGM" */,
 				3811DE0E25C9D37700A708ED /* XCRemoteSwiftPackageReference "Swinject" */,
 				38B17B6425DD90E0005CAE3D /* XCRemoteSwiftPackageReference "SwiftDate" */,
 				CEB434FB28B90B7C00B70274 /* XCRemoteSwiftPackageReference "SwiftCharts" */,
@@ -1074,6 +1096,8 @@
 				448EC0B9ED3AC40912A12519 /* WalnutSettingsViewController.swift in Sources */,
 				49D8EC74D7FE9FB47DBA5E64 /* WalnutPumpViewController.swift in Sources */,
 				5DD11725D69A4856D2B41A2E /* WalnutPumpManager.swift in Sources */,
+				A7C9000000000000000000C1 /* TrioPlusCGMManager.swift in Sources */,
+				A7C9000000000000000000C3 /* TrioPlusCGMManager+UI.swift in Sources */,
 				A1B2C3D4E5F60718293A4B01 /* WalnutBenchSession.swift in Sources */,
 				61CD0043E4A43C3246EB6026 /* WalnutDiagnosticsViewController.swift in Sources */,
 				728CDD9BF3F22A0C64C05837 /* WalnutConnectionViewController.swift in Sources */,
@@ -1769,6 +1793,10 @@
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
+		A7C9000000000000000000A1 /* XCLocalSwiftPackageReference "TrioPlusCGM" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = TrioPlusCGM;
+		};
 		60D20EBBFB9ABAF63584ACD9 /* XCLocalSwiftPackageReference "Walnut" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Vendor/Walnut;
@@ -1847,6 +1875,16 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		A7C9000000000000000000B2 /* TrioPlusCGMCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A7C9000000000000000000A1 /* XCLocalSwiftPackageReference "TrioPlusCGM" */;
+			productName = TrioPlusCGMCore;
+		};
+		A7C9000000000000000000B4 /* XDripDrivers */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A7C9000000000000000000A1 /* XCLocalSwiftPackageReference "TrioPlusCGM" */;
+			productName = XDripDrivers;
+		};
 		A39E4FDA4662ECAAACD1CF5B /* WalnutProtocol */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 60D20EBBFB9ABAF63584ACD9 /* XCLocalSwiftPackageReference "Walnut" */;

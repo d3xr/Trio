@@ -334,6 +334,12 @@ extension PluginSource: CGMManagerDelegate {
                 sensorActivatedAt = cgmTransmitterManager.state.activatedAt
                 sensorStartDate = cgmTransmitterManager.state.activatedAt
                 sensorTransmitterID = cgmTransmitterManager.state.mac
+            } else if let trioPlusManager = cgmManager as? TrioPlusCGMManager {
+                // Only a start reported by the sensor itself, never the time a button was pressed.
+                let session = trioPlusManager.controller.state.session
+                sensorActivatedAt = session.sensorStart
+                sensorStartDate = session.sensorStart
+                sensorTransmitterID = session.sensorIdentifier
             }
 
             // isDisplayOnly means "shifted for visual consistency after calibration"

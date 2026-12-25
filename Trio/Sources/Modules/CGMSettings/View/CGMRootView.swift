@@ -1,6 +1,7 @@
 import LoopKitUI
 import SwiftUI
 import Swinject
+import TrioPlusCGMCore
 
 extension CGMSettings {
     struct RootView: BaseView {
@@ -16,6 +17,7 @@ extension CGMSettings {
         @State private var booleanPlaceholder: Bool = false
         @State var showCGMSelection: Bool = false
         @State private var pendingCGM: CGMCatalogEntry?
+        @State private var trioPlusSourcesEnabled = TrioPlusCGMFeature.isEnabled()
 
         @Environment(\.colorScheme) var colorScheme
         @Environment(AppState.self) var appState
@@ -105,6 +107,15 @@ extension CGMSettings {
                         )
                     }.listRowBackground(Color.chart)
                 }
+
+                Section(
+                    footer: Text(
+                        "Shows Ottai, Sibionics GS1 CN and AiDex sources imported from xDrip+ in Add CGM. They are not verified: Trio does not enact automatic temp basals or SMBs while one is active or for 60 minutes after its last reading."
+                    )
+                ) {
+                    Toggle("Experimental Trio++ CGM sources", isOn: $trioPlusSourcesEnabled)
+                        .onChange(of: trioPlusSourcesEnabled) { _, enabled in TrioPlusCGMFeature.setEnabled(enabled) }
+                }.listRowBackground(Color.chart)
 
                 SettingInputSection(
                     decimalValue: $decimalPlaceholder,

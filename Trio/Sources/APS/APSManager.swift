@@ -5,6 +5,7 @@ import LoopKit
 import LoopKitUI
 import SwiftDate
 import Swinject
+import TrioPlusCGMCore
 
 protocol APSManager {
     func heartbeat(date: Date)
@@ -450,7 +451,18 @@ final class BaseAPSManager: APSManager, Injectable {
         // Closed loop: also enact the determination.
         var enacted = false
         if settings.dosingMode.automation != .off {
-            enacted = try await enactDetermination(determinationID: savedID, selectedPump: selectedPump)
+            // Trio++: glucose from a not yet verified CGM source never drives automatic delivery.
+            // The determination is still calculated and stored; only enactment is skipped.
+            switch TrioPlusDosingInterlock.decision(
+                activeCGMIdentifier: settings.cgm == .plugin ? settings.cgmPluginIdentifier : nil,
+                lastUnverifiedReading: TrioPlusDosingInterlock.lastUnverifiedReading(),
+                now: Date()
+            ) {
+            case .allowed:
+                enacted = try await enactDetermination(determinationID: savedID, selectedPump: selectedPump)
+            case let .blocked(reason):
+                info(.loop, "Determination not enacted: \(reason)")
+            }
         }
 
         let endDate = Date()

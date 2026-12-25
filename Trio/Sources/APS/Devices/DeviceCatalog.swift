@@ -25,6 +25,7 @@ import OmnipodKit
 import SyaiKit
 import SyaiKitUI
 import TandemKit
+import TrioPlusCGMCore
 import UIKit
 
 /// Single source of truth for every CGM and pump Trio can pair with.
@@ -51,6 +52,7 @@ enum DeviceManufacturer: CaseIterable {
     case syai
     case tandem
     case walnut
+    case trioPlusCGM
     case otherSources
     case simulator
 
@@ -68,6 +70,7 @@ enum DeviceManufacturer: CaseIterable {
         case .syai: return "Syai"
         case .tandem: return "Tandem"
         case .walnut: return WalnutPumpManager.localizedTitle
+        case .trioPlusCGM: return String(localized: "Trio++ CGM (experimental)", comment: "Device picker section for Trio++ CGM sources")
         case .otherSources: return String(localized: "Other Sources", comment: "Device picker section for data relays")
         case .simulator: return String(localized: "Simulator", comment: "Device picker section for simulated devices")
         }
@@ -274,7 +277,11 @@ struct CGMCatalogEntry: DeviceCatalogEntry {
     }
 
     var fallbackSymbolName: String { "sensor.tag.radiowaves.forward" }
-    var isSelectableInPicker: Bool { source.cgmType != .none }
+    /// Trio++ CGM sources stay in the catalog so a configured one is always restored,
+    /// but they are offered in the picker only while the experimental switch is on.
+    var isSelectableInPicker: Bool {
+        source.cgmType != .none && (manufacturer != .trioPlusCGM || TrioPlusCGMFeature.isEnabled())
+    }
 
     init(
         _ source: Source,
@@ -406,6 +413,30 @@ extension DeviceCatalog {
             manufacturer: .syai,
             name: "Syai Ultra",
             icon: .uiBundle(identifier: "org.loopkit.SyaiKitUI", asset: "sensor")
+        ),
+
+        // Trio++: sensors imported from the owner's xDrip+ build. Hidden unless the experimental
+        // switch is on; automatic delivery is blocked for them (TrioPlusDosingInterlock).
+        CGMCatalogEntry(
+            .managed(TrioPlusOttaiCGMManager.self, id: TrioPlusOttaiCGMManager.pluginIdentifierValue),
+            manufacturer: .trioPlusCGM,
+            name: "Ottai",
+            supportedModels: ["Global M8", "CN"],
+            icon: .system(symbol: "sensor.tag.radiowaves.forward")
+        ),
+        CGMCatalogEntry(
+            .managed(TrioPlusGS1CGMManager.self, id: TrioPlusGS1CGMManager.pluginIdentifierValue),
+            manufacturer: .trioPlusCGM,
+            name: "Sibionics GS1",
+            supportedModels: ["CN AA55/V115G"],
+            icon: .system(symbol: "sensor.tag.radiowaves.forward")
+        ),
+        CGMCatalogEntry(
+            .managed(TrioPlusAidexCGMManager.self, id: TrioPlusAidexCGMManager.pluginIdentifierValue),
+            manufacturer: .trioPlusCGM,
+            name: "AiDex",
+            supportedModels: ["AiDex X", "LinX", "LumiFlex"],
+            icon: .system(symbol: "sensor.tag.radiowaves.forward")
         ),
 
         CGMCatalogEntry(.native(.nightscout), manufacturer: .otherSources, icon: .trio(asset: "owl")),
