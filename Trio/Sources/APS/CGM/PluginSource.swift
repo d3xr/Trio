@@ -174,7 +174,8 @@ extension PluginSource: CGMManagerDelegate {
 
     /// Trio's watch reads a CGM itself from its shared configuration (`WatchCGMHost`), so the CGM may offer
     /// Read on Apple Watch.
-    func supportsWatchDirectRead(for _: CGMManager) -> Bool { true }
+    /// Trio++ CGM sources have no watch driver and stay phone-only while experimental.
+    func supportsWatchDirectRead(for manager: CGMManager) -> Bool { !(manager is TrioPlusCGMManager) }
 
     func cgmManagerWantsDeletion(_ manager: CGMManager) async {
         info(.cgm, "CGM \(manager.pluginIdentifier) requested removal")
@@ -336,7 +337,8 @@ extension PluginSource: CGMManagerDelegate {
                 sensorTransmitterID = cgmTransmitterManager.state.mac
             } else if let trioPlusManager = cgmManager as? TrioPlusCGMManager {
                 // Only a start reported by the sensor itself, never the time a button was pressed.
-                let session = trioPlusManager.controller.state.session
+                // Snapshot: this runs on processQueue while the controller lives on main.
+                let session = trioPlusManager.stateSnapshot.session
                 sensorActivatedAt = session.sensorStart
                 sensorStartDate = session.sensorStart
                 sensorTransmitterID = session.sensorIdentifier
