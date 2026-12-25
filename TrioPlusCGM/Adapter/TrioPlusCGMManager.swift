@@ -20,15 +20,24 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
     open class var defaultModel: TrioPlusSensorModel { .ottaiGlobal }
 
     public var pluginIdentifier: String { Self.pluginIdentifierValue }
-    public var localizedTitle: String { "\(Self.title) — \(controller.model.displayName)" }
+    public var localizedTitle: String { "\(Self.title) — \(snapshot.state.session.model.displayName)" }
     public func initializationComplete(for _: [Pluggable]) {}
 
     // MARK: state
 
     public weak var cgmManagerDelegate: CGMManagerDelegate?
     public var delegateQueue: DispatchQueue!
+    /// Main-thread confined (driver events arrive on main). Other threads read `snapshot`.
     public let controller: SourceController
     private let lock = NSLock()
+    /// Copy of the controller state for LoopKit/Trio callers on other queues
+    /// (status, highlight, raw state). Updated on main after every change and tick.
+    private struct Snapshot { var state: SourceState; var inSignalLoss: Bool; var isRunning: Bool }
+    private var snapshotValue: Snapshot
+    private var snapshot: Snapshot { lock.lock(); defer { lock.unlock() }; return snapshotValue }
+    /// Lifecycle from the snapshot; safe on any thread.
+    public func lifecycle(at date: Date = Date()) -> SensorLifecycle { snapshot.state.session.lifecycle(at: date) }
+    public var stateSnapshot: SourceState { snapshot.state }
     private var statusObservers: [(CGMManagerStatusObserver, DispatchQueue)] = []
     /// UI refresh hook (main queue).
     public var onChange: (() -> Void)?
@@ -37,6 +46,7 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
         var state = SourceState(model: model, identity: identity)
         state.gs1StartAuthorized = gs1StartAuthorized
         controller = SourceController(state: state)
+        snapshotValue = Snapshot(state: controller.state, inSignalLoss: false, isRunning: false)
         wire()
     }
 
@@ -45,12 +55,23 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
               let state = try? JSONDecoder().decode(SourceState.self, from: data),
               state.session.model.family == Self.family else { return nil }
         controller = SourceController(state: state)
+        snapshotValue = Snapshot(state: controller.state, inSignalLoss: false, isRunning: false)
         wire()
-        if !state.userDisconnected { controller.connect() }
+        if !state.userDisconnected { onMain { [weak self] in self?.controller.connect() } }
     }
 
     public var rawState: RawStateValue {
-        ["state": (try? JSONEncoder().encode(controller.state)) ?? Data(), "version": 1]
+        ["state": (try? JSONEncoder().encode(snapshot.state)) ?? Data(), "version": 1]
+    }
+
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    /// Main thread only.
+    private func refreshSnapshot() {
+        let value = Snapshot(state: controller.state, inSignalLoss: controller.inSignalLoss(), isRunning: controller.isRunning)
+        lock.lock(); snapshotValue = value; lock.unlock()
     }
 
     private func wire() {
@@ -60,48 +81,49 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
             NSLog("[TrioPlusCGM] %@ %@", line.category, line.message)
         }
         controller.onGlucose = { [weak self] readings in self?.deliver(readings) }
-        controller.onStateChange = { [weak self] _ in self?.stateDidChange() }
+        controller.onStateChange = { [weak self] _ in self?.refreshSnapshot(); self?.stateDidChange() }
     }
 
     // MARK: CGMManager
 
     public var isOnboarded: Bool { true }
-    public var providesBLEHeartbeat: Bool { controller.isRunning }
+    public var providesBLEHeartbeat: Bool { snapshot.isRunning }
     public var managedDataInterval: TimeInterval? { nil }
     /// Uploading follows Trio's own Nightscout setting; nothing goes to a manufacturer cloud.
     public var shouldSyncToRemoteService: Bool { true }
-    public var isSearchingForSensor: Bool { controller.state.connection == .scanning }
+    public var isSearchingForSensor: Bool { snapshot.state.connection == .scanning }
 
-    public var inSignalLoss: Bool { controller.inSignalLoss() }
+    public var inSignalLoss: Bool { snapshot.inSignalLoss }
 
     public var isInoperable: Bool {
-        switch controller.lifecycle() {
+        switch lifecycle() {
         case .expired, .ended: return true
         default: return false
         }
     }
 
     public var cgmManagerStatus: CGMManagerStatus {
-        let lifecycle = controller.lifecycle()
+        let state = snapshot.state
+        let lifecycle = state.session.lifecycle(at: Date())
         let valid: Bool
         switch lifecycle {
-        case .active, .warmup, .activationPending: valid = !controller.state.userDisconnected
+        case .active, .warmup, .activationPending: valid = !state.userDisconnected
         default: valid = false
         }
         var warmup = false
         if case .warmup = lifecycle { warmup = true }
         return CGMManagerStatus(hasValidSensorSession: valid, inSensorWarmup: warmup, isInoperable: isInoperable,
-                                lastCommunicationDate: controller.state.latest?.date, device: device)
+                                lastCommunicationDate: state.latest?.date, device: device)
     }
 
     public var device: HKDevice? {
-        HKDevice(name: Self.title, manufacturer: manufacturer, model: controller.model.displayName,
-                 hardwareVersion: nil, firmwareVersion: controller.state.session.firmware,
+        HKDevice(name: Self.title, manufacturer: manufacturer, model: snapshot.state.session.model.displayName,
+                 hardwareVersion: nil, firmwareVersion: snapshot.state.session.firmware,
                  softwareVersion: "TrioPlusCGM", localIdentifier: nil, udiDeviceIdentifier: nil)
     }
 
     private var manufacturer: String {
-        switch controller.model.family {
+        switch snapshot.state.session.model.family {
         case .ottai: return "Ottai"
         case .sibionics: return "Sibionics"
         case .aidex: return "Microtech"
@@ -109,7 +131,7 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
     }
 
     public var glucoseDisplay: GlucoseDisplayable? {
-        guard let latest = controller.state.latest, Date().timeIntervalSince(latest.date) < 15 * 60 else { return nil }
+        guard let latest = snapshot.state.latest, Date().timeIntervalSince(latest.date) < 15 * 60 else { return nil }
         return TrioPlusGlucoseDisplay(latest: latest)
     }
 
@@ -117,6 +139,7 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
         // Trio calls this every minute: let the supervisor recover a stuck driver.
         DispatchQueue.main.async { [weak self] in
             self?.controller.tick()
+            self?.refreshSnapshot()
             completion(.noData)
         }
     }
@@ -135,11 +158,11 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
     }
 
     public var debugDescription: String {
-        let s = controller.state
+        let s = snapshot.state
         return """
         ## \(Self.pluginIdentifierValue)
         * model: \(s.session.model.rawValue)
-        * lifecycle: \(controller.lifecycle())
+        * lifecycle: \(lifecycle())
         * connection: \(s.connection.rawValue), userDisconnected: \(s.userDisconnected)
         * sensorStart: \(String(describing: s.session.sensorStart)) confirmed: \(s.session.sensorStartConfirmed)
         * lastCommand: \(String(describing: s.session.lastCommand))

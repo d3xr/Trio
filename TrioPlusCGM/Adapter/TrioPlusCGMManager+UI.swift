@@ -48,8 +48,8 @@ extension TrioPlusCGMManager: CGMManagerUI {
     }
 
     public var cgmStatusHighlight: DeviceStatusHighlight? {
-        if controller.state.userDisconnected { return TrioPlusHighlight("Disconnected", "antenna.radiowaves.left.and.right.slash", .warning) }
-        switch controller.lifecycle() {
+        if stateSnapshot.userDisconnected { return TrioPlusHighlight("Disconnected", "antenna.radiowaves.left.and.right.slash", .warning) }
+        switch lifecycle() {
         case .warmup: return TrioPlusHighlight("Sensor warmup", "clock", .normalCGM)
         case .expired: return TrioPlusHighlight("Sensor expired", "exclamationmark.circle.fill", .critical)
         case .ended: return TrioPlusHighlight("Sensor ended", "exclamationmark.circle.fill", .critical)
@@ -62,7 +62,7 @@ extension TrioPlusCGMManager: CGMManagerUI {
     }
 
     public var cgmLifecycleProgress: DeviceLifecycleProgress? {
-        switch controller.lifecycle() {
+        switch lifecycle() {
         case let .warmup(progress, _): return TrioPlusProgress(percentComplete: progress, progressState: .dimmed)
         case let .active(progress, _):
             return TrioPlusProgress(percentComplete: progress, progressState: progress > 0.9 ? .warning : .normalCGM)
