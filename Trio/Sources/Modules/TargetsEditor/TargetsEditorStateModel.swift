@@ -14,13 +14,18 @@ extension TargetsEditor {
         @Published var initialItems: [Item] = []
         @Published var therapyItems: [TherapySettingItem] = []
         @Published var shouldDisplaySaving: Bool = false
+        private var sourceRows: [TherapySettingItem] = []
+        private var initialStorageRows: [TherapySettingItem] = []
 
         let timeValues = stride(from: 0.0, to: 1.days.timeInterval, by: 30.minutes.timeInterval).map { $0 }
 
+        var targetPickerSetting: PickerSetting {
+            TherapyProfileLimits.target.glucosePickerSetting(value: 110)
+        }
+
         var rateValues: [Decimal] {
             let settingsProvider = PickerSettingsProvider.shared
-            let glucoseSetting = TherapyProfileLimits.target.glucosePickerSetting(value: 110)
-            return settingsProvider.generatePickerValues(from: glucoseSetting, units: units)
+            return settingsProvider.generatePickerValues(from: targetPickerSetting, units: units)
         }
 
         var canAdd: Bool {
@@ -29,46 +34,64 @@ extension TargetsEditor {
         }
 
         var hasChanges: Bool {
-            initialItems != items
+            resolvedStorageRows().map { ($0.time, $0.value) } != initialStorageRows.map { ($0.time, $0.value) }
         }
 
         private(set) var units: GlucoseUnits = .mgdL
 
+        func resolvedStorageRows() -> [TherapySettingItem] {
+            TherapyScheduleValueRetention.glucoseRowsForStorage(
+                sourceRows,
+                setting: targetPickerSetting,
+                units: units,
+                times: timeValues
+            )
+        }
+
+        func loadSourceRows(_ targets: [BGTargetEntry], units: GlucoseUnits) {
+            self.units = units
+            sourceRows = targets.map {
+                TherapySettingItem(time: Double($0.offset * 60), value: $0.low)
+            }.sorted { $0.time < $1.time }
+            syncItemsFromSourceRows()
+            initialItems = items.map { Item(lowIndex: $0.lowIndex, highIndex: $0.highIndex, timeIndex: $0.timeIndex) }
+            initialStorageRows = resolvedStorageRows()
+        }
+
+        private func syncItemsFromSourceRows() {
+            let rates = rateValues
+            items = sourceRows.map { row in
+                let index = TherapyScheduleValueRetention.closestConservativeIndex(for: row.value, in: rates)
+                return Item(
+                    lowIndex: index,
+                    highIndex: index,
+                    timeIndex: TherapyScheduleValueRetention.closestTimeIndex(for: row.time, in: timeValues)
+                )
+            }.sorted { $0.timeIndex < $1.timeIndex }
+        }
+
         // Convert items to TherapySettingItem format
         func getTherapyItems() -> [TherapySettingItem] {
-            items.map { item in
-                TherapySettingItem(
-                    time: timeValues[item.timeIndex],
-                    value: rateValues[item.lowIndex]
-                )
-            }
+            TherapyScheduleValueRetention.displayed(sourceRows, rates: rateValues, times: timeValues)
         }
 
         // Update items from TherapySettingItem format
         func updateFromTherapyItems(_ therapyItems: [TherapySettingItem]) {
-            items = therapyItems.map { therapyItem in
-                let timeIndex = timeValues.firstIndex(where: { abs($0 - therapyItem.time) < 1 }) ?? 0
-                let lowIndex = rateValues.firstIndex(of: therapyItem.value) ?? 0
-                return Item(lowIndex: lowIndex, highIndex: lowIndex, timeIndex: timeIndex)
-            }
+            sourceRows = TherapyScheduleValueRetention.mergedValues(
+                input: therapyItems,
+                displayed: getTherapyItems(),
+                original: sourceRows
+            )
+            syncItemsFromSourceRows()
         }
 
         override func subscribe() {
-            units = settingsManager.settings.units
-
+            let currentUnits = settingsManager.settings.units
             editedProfile = profileName.flatMap { therapyProfileManager.profile(named: $0) }
             liveBase = profileName == nil ? therapyProfileManager.activeProfile() : nil
             bannerInfo = TherapyProfileBannerInfo.make(manager: therapyProfileManager, profileName: profileName)
             let profile = editedProfile?.bgTargets ?? provider.profile
-
-            items = profile.targets.map { value in
-                let timeIndex = timeValues.firstIndex(of: Double(value.offset * 60)) ?? 0
-                let lowIndex = resolveRateIndex(rate: value.low) ?? 0
-                let highIndex = resolveRateIndex(rate: value.high) ?? 0
-                return Item(lowIndex: lowIndex, highIndex: highIndex, timeIndex: timeIndex)
-            }
-
-            initialItems = items.map { Item(lowIndex: $0.lowIndex, highIndex: $0.highIndex, timeIndex: $0.timeIndex) }
+            loadSourceRows(profile.targets, units: currentUnits)
         }
 
         func add() {
@@ -82,27 +105,26 @@ extension TargetsEditor {
             }
 
             let newItem = Item(lowIndex: low, highIndex: high, timeIndex: time)
-
             items.append(newItem)
+            sourceRows.append(TherapySettingItem(time: timeValues[time], value: rateValues[low]))
         }
 
         func save() {
             guard hasChanges else { return }
             shouldDisplaySaving.toggle()
 
-            let targets = items.map { item -> BGTargetEntry in
+            let storage = resolvedStorageRows()
+            let targets = storage.map { row -> BGTargetEntry in
                 let formatter = DateFormatter()
                 formatter.timeZone = TimeZone(secondsFromGMT: 0)
                 formatter.dateFormat = "HH:mm:ss"
-                let date = Date(timeIntervalSince1970: self.timeValues[item.timeIndex])
+                let date = Date(timeIntervalSince1970: row.time)
                 let minutes = Int(date.timeIntervalSince1970 / 60)
-                let low = self.rateValues[item.lowIndex]
-                let high = low
-                return BGTargetEntry(low: low, high: high, start: formatter.string(from: date), offset: minutes)
+                return BGTargetEntry(low: row.value, high: row.value, start: formatter.string(from: date), offset: minutes)
             }
             let profile = BGTargets(units: .mgdL, userPreferredUnits: .mgdL, targets: targets)
             if let profileName, let editedProfile {
-                saveToProfile(profileName, base: editedProfile, updated: editedProfile.replacing(bgTargets: profile))
+                saveToProfile(profileName, base: editedProfile, updated: editedProfile.replacing(bgTargets: profile), savedStorage: storage)
                 return
             }
             guard let liveBase, let provider else { return }
@@ -118,10 +140,13 @@ extension TargetsEditor {
                 }
                 info(.settings, "Glucose target schedule saved with \(targets.count) entries")
                 initialItems = items.map { Item(lowIndex: $0.lowIndex, highIndex: $0.highIndex, timeIndex: $0.timeIndex) }
+                initialStorageRows = storage
             }
         }
 
-        private func saveToProfile(_ name: String, base: TrioTherapyProfile, updated: TrioTherapyProfile) {
+        private func saveToProfile(
+            _ name: String, base: TrioTherapyProfile, updated: TrioTherapyProfile, savedStorage: [TherapySettingItem]
+        ) {
             Task { @MainActor in
                 do {
                     editedProfile = try await therapyProfileManager.save(
@@ -130,6 +155,7 @@ extension TargetsEditor {
                         baseFingerprint: base.fingerprint(units: .mgdL)
                     )
                     initialItems = items.map { Item(lowIndex: $0.lowIndex, highIndex: $0.highIndex, timeIndex: $0.timeIndex) }
+                    initialStorageRows = savedStorage
                     info(.settings, "Glucose target schedule of profile \(updated.fingerprint(units: .mgdL)) saved")
                 } catch {
                     profileSaveError = error.localizedDescription
@@ -139,13 +165,23 @@ extension TargetsEditor {
 
         func validate() {
             DispatchQueue.main.async {
-                let uniq = Array(Set(self.items))
-                let sorted = uniq.sorted { $0.timeIndex < $1.timeIndex }
-                    .map { item -> Item in
-                        Item(lowIndex: item.lowIndex, highIndex: item.highIndex, timeIndex: item.timeIndex)
+                var seenTimeIndices = Set<Int>()
+                var normalized: [TherapySettingItem] = []
+                for row in self.sourceRows.sorted(by: { $0.time < $1.time }) {
+                    let timeIndex = TherapyScheduleValueRetention.closestTimeIndex(for: row.time, in: self.timeValues)
+                    if seenTimeIndices.insert(timeIndex).inserted {
+                        var copy = row
+                        copy.time = self.timeValues[timeIndex]
+                        normalized.append(copy)
                     }
-                sorted.first?.timeIndex = 0
-                self.items = sorted
+                }
+                if !normalized.isEmpty {
+                    normalized[0].time = 0
+                }
+                if self.sourceRows != normalized {
+                    self.sourceRows = normalized
+                }
+                self.syncItemsFromSourceRows()
 
                 if self.items.isEmpty {
                     self.units = self.settingsManager.settings.units
@@ -159,7 +195,7 @@ extension TargetsEditor {
             }
             if let min = rateValues.first, let max = rateValues.last {
                 if rate >= (min - 1), rate <= (max + 1) {
-                    return rateValues.findClosestIndex(to: rate)
+                    return TherapyScheduleValueRetention.closestConservativeIndex(for: rate, in: rateValues)
                 }
             }
 

@@ -9,6 +9,75 @@ import OmnipodKit
 import SwiftUI
 
 /// Model that holds the data collected during onboarding.
+internal enum TherapyScheduleValueRetention {
+    /// Closest index in an ascending array. Exact midpoint ties pick the higher mg/dL value,
+    /// which is conservative (less insulin) for both ISF and BG target schedules.
+    static func closestConservativeIndex(for value: Decimal, in options: [Decimal]) -> Int {
+        guard !options.isEmpty else { return 0 }
+        var bestIndex = 0
+        var bestDistance = abs(options[0] - value)
+        for index in 1..<options.count {
+            let candidate = options[index]
+            let distance = abs(candidate - value)
+            if distance < bestDistance || (distance == bestDistance && candidate > options[bestIndex]) {
+                bestDistance = distance
+                bestIndex = index
+            }
+        }
+        return bestIndex
+    }
+
+    static func closestTimeIndex(for value: TimeInterval, in options: [TimeInterval]) -> Int {
+        options.enumerated().min(by: {
+            abs($0.element - value) < abs($1.element - value)
+        })?.offset ?? 0
+    }
+
+    static func displayed(_ rows: [TherapySettingItem], rates: [Decimal], times: [TimeInterval]) -> [TherapySettingItem] {
+        rows.map { source in
+            var row = source
+            row.value = rates[closestConservativeIndex(for: source.value, in: rates)]
+            row.time = times[closestTimeIndex(for: source.time, in: times)]
+            return row
+        }.sorted { $0.time < $1.time }
+    }
+
+    /// Retains the exact source mg/dL value for unchanged rows identified by UUID,
+    /// even when another row is edited or the midnight row is deleted.
+    static func mergedValues(
+        input: [TherapySettingItem], displayed: [TherapySettingItem], original: [TherapySettingItem]
+    ) -> [TherapySettingItem] {
+        input.map { item in
+            guard let prior = displayed.first(where: { $0.id == item.id }), prior.value == item.value,
+                  let source = original.first(where: { $0.id == item.id }) else { return item }
+            var retained = item
+            retained.value = source.value
+            return retained
+        }
+    }
+
+    /// A mmol/L picker may render two adjacent integer mg/dL values identically.
+    /// Preserve the original integer when it is within bounds and renders the same.
+    static func glucoseRowsForStorage(
+        _ rows: [TherapySettingItem],
+        setting: PickerSetting,
+        units: GlucoseUnits,
+        times: [TimeInterval],
+        provider: PickerSettingsProvider = .shared
+    ) -> [TherapySettingItem] {
+        let options = provider.generatePickerValues(from: setting, units: units)
+        return displayed(rows, rates: options, times: times).map { row in
+            guard let source = rows.first(where: { $0.id == row.id }),
+                  (setting.min ... setting.max).contains(source.value),
+                  source.value == Decimal(NSDecimalNumber(decimal: source.value).intValue),
+                  source.value.asUnit(units) == row.value.asUnit(units) else { return row }
+            var exact = row
+            exact.value = source.value
+            return exact
+        }
+    }
+}
+
 extension Onboarding {
     @Observable final class StateModel: BaseStateModel<Provider> {
         @ObservationIgnored @Injected() var fileStorage: FileStorage!
@@ -362,12 +431,7 @@ extension Onboarding {
         // A row carries the same identity through sorting, editing and deletion.
         // In particular, deleting midnight moves another row to midnight.
         private func displayed(_ rows: [TherapySettingItem], rates: [Decimal]) -> [TherapySettingItem] {
-            rows.map { source in
-                var row = source
-                row.value = rates[closestIndex(for: source.value, in: rates)]
-                row.time = sharedTimeValues[closestIndex(for: source.time, in: sharedTimeValues)]
-                return row
-            }.sorted { $0.time < $1.time }
+            TherapyScheduleValueRetention.displayed(rows, rates: rates, times: sharedTimeValues)
         }
 
         func getISFTherapyItems() -> [TherapySettingItem] {
@@ -414,13 +478,7 @@ extension Onboarding {
         private func mergedValues(
             input: [TherapySettingItem], displayed: [TherapySettingItem], original: [TherapySettingItem]
         ) -> [TherapySettingItem] {
-            input.map { item in
-                guard let prior = displayed.first(where: { $0.id == item.id }), prior.value == item.value,
-                      let source = original.first(where: { $0.id == item.id }) else { return item }
-                var retained = item
-                retained.value = source.value
-                return retained
-            }
+            TherapyScheduleValueRetention.mergedValues(input: input, displayed: displayed, original: original)
         }
 
         /// Updates the ISF editor items based on the provided therapy setting items.
@@ -604,16 +662,9 @@ extension Onboarding {
         // A mmol/L picker may use the same label for two adjacent mg/dL values.
         // Keep the original integer if it is in range and renders identically.
         func glucoseRowsForStorage(_ rows: [TherapySettingItem], setting: PickerSetting) -> [TherapySettingItem] {
-            let options = settingsProvider.generatePickerValues(from: setting, units: units)
-            return displayed(rows, rates: options).map { row in
-                guard let source = rows.first(where: { $0.id == row.id }),
-                      (setting.min ... setting.max).contains(source.value),
-                      source.value == Decimal(NSDecimalNumber(decimal: source.value).intValue),
-                      source.value.asUnit(units) == row.value.asUnit(units) else { return row }
-                var exact = row
-                exact.value = source.value
-                return exact
-            }
+            TherapyScheduleValueRetention.glucoseRowsForStorage(
+                rows, setting: setting, units: units, times: sharedTimeValues, provider: settingsProvider
+            )
         }
 
         func saveISFValues() {
