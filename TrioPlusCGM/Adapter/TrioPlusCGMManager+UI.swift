@@ -322,10 +322,20 @@ struct TrioPlusSettingsView: View {
                     row("Started", start.formatted(date: .abbreviated, time: .shortened) + (state.session.sensorStartConfirmed ? "" : " (not confirmed)"))
                 }
                 if let end = state.session.warmupEndsAt, case .warmup = lifecycle { row("Warm-up ends", end.formatted(date: .omitted, time: .shortened)) }
-                if let expires = state.session.expiresAt { row("Expires", expires.formatted(date: .abbreviated, time: .shortened)) }
-                row("Lifetime", "\(Int(state.session.lifetime / 86400)) days" + (state.session.reportedLifetime == nil ? " (rated)" : " (reported by sensor)"))
                 if let battery = state.batteryPercent { row("Battery", "\(battery)%") }
                 if let firmware = state.session.firmware { row("Firmware", firmware) }
+            }
+            Section(header: Text("Sensor lifetime"), footer: Text(TrioPlusText.lifetimeFooter)) {
+                ForEach(LifetimePresentation.make(session: state.session, lifetime: state.lifetime, now: Date()).rows, id: \.id) { line in
+                    if line.id == "extension" || line.id == "simulation" || line.id == "parameter" {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(line.title)
+                            Text(line.value).font(.caption).foregroundColor(line.id == "simulation" ? .orange : .secondary)
+                        }
+                    } else {
+                        row(line.title, line.value)
+                    }
+                }
             }
             Section(header: Text("Readings")) {
                 if let latest = state.latest {
@@ -412,6 +422,7 @@ enum TrioPlusText {
     static let experimentalFooter = "Experimental Trio++ source imported from xDrip+. Readings are shown and stored, but Trio does not enact automatic temp basals or SMBs while this source is active, or for 60 minutes after its last reading."
     static let ottaiAccountFooter = "Ottai sensors need per-sensor Bluetooth keys from your manufacturer account. Trio++ does not store your password and does not upload glucose to the manufacturer."
     static let gs1StartFooter = "GS1 CN has no separate start command: the first history request after connecting may start an unused sensor. Glucose is calculated on the phone by the GS1Native library; without it this source shows no glucose."
+    static let lifetimeFooter = "Trio++ accepts glucose only within the manufacturer lifetime. It sends no lifetime command to a sensor. xDrip+ lifetime experiments exist only in the simulation test target."
     static let activationWarning = "Activation cannot be undone. Trio++ requests only the manufacturer-rated lifetime. Starting a new sensor from Trio++ has not been tested on hardware; the result is shown only after the sensor reports its new session."
 
     static func describe(_ lifecycle: SensorLifecycle) -> String {

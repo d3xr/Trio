@@ -421,12 +421,12 @@ final class LifetimeScenarioTests: XCTestCase {
         let p = LifetimePresentation.make(session: s.controller.state.session, lifetime: s.controller.state.lifetime, now: clock.now)
         XCTAssertFalse(p.extensionActionAvailable)
         let rows = Dictionary(uniqueKeysWithValues: p.rows.map { ($0.id, $0) })
-        XCTAssertEqual(rows["rated"]?.value, "15 д")
-        XCTAssertTrue(rows["parameter"]?.value.contains("30 д, прочитан с сенсора") ?? false)
-        XCTAssertTrue(rows["parameter"]?.value.contains("только в пределах срока производителя") ?? false)
-        XCTAssertTrue(rows["simulation"]?.title.contains("СИМУЛЯЦИЯ") ?? false)
-        XCTAssertTrue(rows["simulation"]?.value.contains("параметр прочитан назад и совпал") ?? false)
-        XCTAssertTrue(rows["simulation"]?.value.contains("исходный срок ещё не наступил") ?? false)
+        XCTAssertEqual(rows["rated"]?.value, "15 d")
+        XCTAssertTrue(rows["parameter"]?.value.contains("30 d, read from sensor") ?? false)
+        XCTAssertTrue(rows["parameter"]?.value.contains("only within the manufacturer lifetime") ?? false)
+        XCTAssertTrue(rows["simulation"]?.title.contains("SIMULATION") ?? false)
+        XCTAssertTrue(rows["simulation"]?.value.contains("parameter read back: 30 d") ?? false)
+        XCTAssertTrue(rows["simulation"]?.value.contains("original end not reached yet") ?? false)
     }
 
     // MARK: - GS1: continued reading after 14 days

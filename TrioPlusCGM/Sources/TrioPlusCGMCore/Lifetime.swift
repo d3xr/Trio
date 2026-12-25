@@ -261,68 +261,68 @@ public struct LifetimePresentation: Equatable, Sendable {
     public let extensionActionAvailable: Bool
 
     public static func make(session: SensorSession, lifetime: LifetimeState?, now: Date,
-                            calendar: Calendar = .current, locale: Locale = Locale(identifier: "ru_RU")) -> LifetimePresentation {
+                            timeZone: TimeZone = .current) -> LifetimePresentation {
         let model = session.model
         let rated = model.capabilities.ratedLifetime
         var rows: [Row] = []
         let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
         formatter.dateFormat = "d MMM yyyy, HH:mm"
-        func days(_ t: TimeInterval) -> String {
-            let d = t / 86400
-            return d == d.rounded() ? "\(Int(d)) д" : String(format: "%.1f д", d)
-        }
-        rows.append(Row(id: "rated", title: "Срок производителя", value: days(session.lifetime)))
+        rows.append(Row(id: "rated", title: "Manufacturer lifetime", value: days(session.lifetime)))
         if let start = session.sensorStart {
-            rows.append(Row(id: "start", title: "Старт сенсора", value: formatter.string(from: start) + (session.sensorStartConfirmed ? "" : " (не подтверждён)")))
+            rows.append(Row(id: "start", title: "Sensor start", value: formatter.string(from: start) + (session.sensorStartConfirmed ? "" : " (not confirmed)")))
             let end = start.addingTimeInterval(session.lifetime)
-            rows.append(Row(id: "end", title: "Окончание", value: formatter.string(from: end)))
+            rows.append(Row(id: "end", title: "Ends", value: formatter.string(from: end)))
             let remaining = end.timeIntervalSince(now)
-            rows.append(Row(id: "remaining", title: "Осталось", value: remaining > 0 ? remainingText(remaining) : "срок истёк"))
+            rows.append(Row(id: "remaining", title: "Remaining", value: remaining > 0 ? remainingText(remaining) : "expired"))
         }
         if let parameter = lifetime?.parameter {
             let source: String
             switch parameter.source {
-            case .cloud: source = "из облака производителя"
-            case .sensorReport: source = "сообщён сенсором"
-            case .sensorReadback: source = "прочитан с сенсора"
+            case .cloud: source = "manufacturer cloud"
+            case .sensorReport: source = "reported by sensor"
+            case .sensorReadback: source = "read from sensor"
             }
             var value = "\(days(parameter.value)), \(source)"
             if parameter.value > rated + 1, model != .aidex {
-                value += "; Trio++ принимает показания только в пределах срока производителя"
+                value += "; Trio++ accepts readings only within the manufacturer lifetime"
             }
-            rows.append(Row(id: "parameter", title: "Параметр срока", value: value))
+            rows.append(Row(id: "parameter", title: "Lifetime parameter", value: value))
         }
-        rows.append(Row(id: "extension", title: "Продление", value: extensionText(model: model)))
+        rows.append(Row(id: "extension", title: "Extension", value: extensionText(model: model)))
         if let record = lifetime?.extensionRecord, record.isSimulation {
-            rows.append(Row(id: "simulation", title: "СИМУЛЯЦИЯ (не физический датчик)", value: simulationText(record, now: now)))
+            rows.append(Row(id: "simulation", title: "SIMULATION (not a physical sensor)", value: simulationText(record, now: now)))
         }
         return LifetimePresentation(rows: rows, extensionActionAvailable: false)
+    }
+
+    static func days(_ t: TimeInterval) -> String {
+        let d = t / 86400
+        return d == d.rounded() ? "\(Int(d)) d" : String(format: "%.1f d", d)
     }
 
     static func remainingText(_ t: TimeInterval) -> String {
         let total = Int(t / 60)
         let d = total / 1440, h = (total % 1440) / 60, m = total % 60
-        if d > 0 { return "\(d) д \(h) ч" }
-        if h > 0 { return "\(h) ч \(m) мин" }
-        return "\(m) мин"
+        if d > 0 { return "\(d) d \(h) h" }
+        if h > 0 { return "\(h) h \(m) min" }
+        return "\(m) min"
     }
 
     static func extensionText(model: TrioPlusSensorModel) -> String {
         switch model.capabilities.lifetimeExtension {
-        case let .hardwareVerified(note): return "Подтверждено: \(note)"
-        case .unverified: return "Не подтверждено на сенсоре"
-        case .notSupported: return "Не поддерживается производителем"
+        case let .hardwareVerified(note): return "Verified: \(note)"
+        case .unverified: return "Not verified on a sensor"
+        case .notSupported: return "Not supported by the manufacturer"
         case .withheld:
             switch model {
             case .ottaiCN, .ottaiGlobal:
-                return "Запрос 30 дней (xDrip+) не подтверждён на сенсоре; выполняется только в тестовом стенде, на датчик не отправляется"
+                return "The xDrip+ 30-day request is unverified on sensors; it runs only in the simulation test target and is never sent to a sensor"
             case .sibionicsGS1CN:
-                return "Чтение после 14 дней (xDrip+, в тестировании) выполняется только в тестовом стенде; в Trio показания после 14 дней не передаются"
+                return "Reading after 14 days (in testing in xDrip+) runs only in the simulation test target; Trio receives no readings after 14 days"
             case .aidex:
-                return "Не поддерживается"
+                return "Not supported"
             }
         }
     }
@@ -330,20 +330,23 @@ public struct LifetimePresentation: Equatable, Sendable {
     static func simulationText(_ r: LifetimeExtensionRecord, now: Date) -> String {
         let stage: String
         switch r.stage {
-        case .requested: stage = "запрошено"
-        case .sent: stage = "отправлено"
-        case .acknowledged: stage = "получено подтверждение записи (ACK)"
-        case .parameterConfirmed: stage = "параметр прочитан назад и совпал"
-        case .alreadySatisfied: stage = "параметр уже не меньше цели, запись не нужна"
-        case .failed: stage = "ошибка: \(r.detail ?? "")"
-        case .uncertain: stage = "неизвестно (прервано), нужен повторный опрос без записи"
+        case .requested: stage = r.kind == .continuedReading ? "local consent on, nothing sent to the sensor" : "requested"
+        case .sent: stage = "write sent"
+        case .acknowledged: stage = "write acknowledged (ATT), parameter not yet read back"
+        case .parameterConfirmed:
+            let value = r.confirmedValue.map(days) ?? "?"
+            stage = r.confirmedValue.map { abs($0 - r.requestedTarget) < 1 } ?? true
+                ? "parameter read back: \(value)" : "parameter read back: \(value) (requested \(days(r.requestedTarget)))"
+        case .alreadySatisfied: stage = "parameter already at or above the target, nothing written"
+        case .failed: stage = "failed: \(r.detail ?? "")"
+        case .uncertain: stage = "unknown (interrupted); only a read-only check may resolve it"
         }
         let effect: String
         switch r.effect(at: now) {
-        case .notYetDue: effect = "исходный срок ещё не наступил"
-        case .unknown: effect = "фактическое продление не установлено"
-        case .continuedPastOriginalEnd: effect = "в симуляции данные шли после исходного срока"
-        case .stoppedAtOriginalEnd: effect = "в симуляции сенсор остановился на исходном сроке"
+        case .notYetDue: effect = "original end not reached yet"
+        case .unknown: effect = "actual extension not observed"
+        case .continuedPastOriginalEnd: effect = "simulated data continued after the original end"
+        case .stoppedAtOriginalEnd: effect = "simulated sensor stopped at the original end"
         }
         return "\(stage); \(effect)"
     }

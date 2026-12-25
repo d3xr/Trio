@@ -21,7 +21,38 @@ PORTS = {
         'drop_if_body_contains': ['RootApplicationCoordinator'],
         'experiment': True,
     }),
+    'GS1IntegrationTests.swift': ('LifetimeExperimentTests', {
+        'reason': 'xDrip application layers (Core Data, root coordinator, alerts, Lab widget, backup, '
+                  'Loop share, peripheral screens) are not part of Trio++; Trio++ has SourceController and its own tests',
+        'drop_if_body_contains': ['GS1WidgetSnapshot', 'CoreDataManager', 'ConstantsCoreData', 'XDripCGMMetadata',
+                                  'GS1LabCGMDelegate', 'BgReading', 'LoopShareType', 'CollectorBuild',
+                                  'BluetoothPeripheralManager', 'AlertKind', 'UNNotificationRequest',
+                                  'RootApplicationCoordinator', 'LoopManager', 'GS1PipelineNotificationCenter',
+                                  'BluetoothPeripheralDetailState', 'AlertManager', 'LabWriteSentinel',
+                                  'GS1PrivateReplayInput', 'GS1LabIsolation', 'GS1Lab', 'BluetoothPeripheralsViewModel',
+                                  'BluetoothPeripheralType', 'BluetoothPeripheralTextEntry', 'Backup', 'AlertTypesAccessor',
+                                  'AlertNotificationScheduling', 'AlertEntriesAccessor', 'Bundle.main', 'SibionicsCNType'],
+        'experiment': True,
+        # The V115G calculation is the GS1Native binary; without it these tests are skipped, not faked.
+        'drop_imports': ['CoreData', 'UserNotifications'],
+        # The Linux type checker does not infer Double for this integer-literal product.
+        'replace': [('XCTAssertEqual(delegate.sensorAges, [20165 * 60])', 'XCTAssertEqual(delegate.sensorAges, [TimeInterval(20165 * 60)])')],
+        'native_tokens': ['session(', 'feed(', 'legacyStore(', 'GS1Session(', '.ingest(', 'GS1V115GEngine'],
+    }),
+    'AidexIntegrationTests.swift': ('XDripDriversTests', {
+        'reason': 'RootApplicationCoordinator and the xDrip peripheral registry are xDrip application code',
+        'drop_if_body_contains': ['RootApplicationCoordinator', 'BluetoothPeripheralType'],
+    }),
 }
+
+NATIVE = ('    private static let nativeDependent: Set<String> = [{names}]\n'
+          '    override func setUpWithError() throws {{\n'
+          '        try super.setUpWithError()\n'
+          '        #if !canImport(GS1Native)\n'
+          '        let method = String(name.split(whereSeparator: {{ !($0.isLetter || $0.isNumber || $0 == "_") }}).last ?? "")\n'
+          '        if Self.nativeDependent.contains(method) {{ throw XCTSkip("needs the GS1Native V115G binary") }}\n'
+          '        #endif\n'
+          '    }}\n\n')
 
 EXPERIMENT = ('    override func invokeTest() {\n'
               '        let experiment = LifetimeExperiment.open(transport: .simulated)\n'
@@ -79,6 +110,20 @@ def port(source: Path, name: str, config: dict) -> str:
         if any(token in body for token in config['drop_if_body_contains']):
             drop.append((start, end))
             removed.append(re.search(r'(func|class|struct|enum|extension) ([A-Za-z0-9_]+)', body).group(2))
+    native = []
+    if config.get('native_tokens'):
+        for start, end, kind in declarations(lines):
+            if kind == 'class' and 'XCTestCase' in lines[start]:
+                inner = lines[start + 1:end]
+                helpers = {}
+                for s_, e_, k in declarations(inner):
+                    member = '\n'.join(inner[s_:e_ + 1])
+                    m = re.search(r'func ([A-Za-z0-9_]+)', member)
+                    if m: helpers[m.group(1)] = member
+                for fname, member in helpers.items():
+                    if fname.startswith('test') and fname not in removed:
+                        if any(t in member for t in config['native_tokens']):
+                            native.append(fname)
     keep = [True] * len(lines)
     for s, e in drop:
         for k in range(s, e + 1):
@@ -96,6 +141,14 @@ def port(source: Path, name: str, config: dict) -> str:
     if config.get('experiment'):
         # Each test runs with the simulation-only lifetime experiment open (see LifetimeExperiment).
         out = re.sub(r'^(final class [A-Za-z0-9_]+: XCTestCase \{\n)', r'\1' + EXPERIMENT, out, flags=re.M)
+    if native:
+        names = ', '.join(f'"{n}"' for n in sorted(set(native) - set(removed)))
+        out = re.sub(r'^(final class [A-Za-z0-9_]+: XCTestCase \{\n)', lambda m: m.group(1) + NATIVE.format(names=names), out, count=1, flags=re.M)
+    for old, new in config.get('replace', []):
+        assert out.count(old) == 1, old
+        out = out.replace(old, new)
+    for module in config.get('drop_imports', []):
+        out = out.replace(f'import {module}\n', '', 1)
     out = out.replace('import UIKit\n', '#if canImport(UIKit)\nimport UIKit\n#endif\n', 1)
     header = HEADER.format(name=name, dropped=', '.join(removed) if removed else 'none') + f'// Reason: {config["reason"]}.\n'
     return header + out
