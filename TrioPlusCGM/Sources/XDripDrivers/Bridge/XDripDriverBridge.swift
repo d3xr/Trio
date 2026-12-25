@@ -169,7 +169,11 @@ public final class XDripDriverBridge: NSObject {
     public var ottaiCommandStatus: Int? { (transmitter as? CGMOttaiTransmitter)?.sensorCommandStatus }
 
     /// Ottai: a lifetime request whose result has not been read yet is stored on this phone.
-    public var ottaiLifetimeResultPending: Bool {
+    public var ottaiLifetimeResultPending: Bool { Self.ottaiLifetimeResultPending(model: model, identity: identity) }
+
+    /// The driver decides "read result" vs "write" by this stored intent alone (as xDrip+ does),
+    /// so the button label must follow it too.
+    public static func ottaiLifetimeResultPending(model: TrioPlusSensorModel, identity: SensorIdentity) -> Bool {
         guard model == .ottaiCN || model == .ottaiGlobal else { return false }
         return OttaiRegistry.hasLifetimeIntent(OttaiConstants.canonicalSensorId(identity.primary))
     }
@@ -185,13 +189,17 @@ public final class XDripDriverBridge: NSObject {
     var ottaiTransmitterForTesting: CGMOttaiTransmitter? { transmitter as? CGMOttaiTransmitter }
     var gs1TransmitterForTesting: CGMSibionicsTransmitter? { transmitter as? CGMSibionicsTransmitter }
 
-    /// Ottai: last status line saved by the activation/lifetime flows.
+    /// Ottai: last status line saved by the activation/lifetime flows. GS1: the driver's status
+    /// line, as in xDrip+'s GS1 "Status" row. Display only.
     public var driverStatus: String? {
         switch model {
         case .ottaiCN, .ottaiGlobal:
             let id = OttaiConstants.canonicalSensorId(identity.primary)
             return OttaiRegistry.lifetimeStatus(id) ?? OttaiRegistry.activationStatus(id)
-        default: return nil
+        case .sibionicsGS1CN:
+            let text = (transmitter as? CGMSibionicsTransmitter)?.statusText ?? ""
+            return text.isEmpty ? nil : text
+        case .aidex: return nil
         }
     }
 

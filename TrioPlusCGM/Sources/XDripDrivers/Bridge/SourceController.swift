@@ -169,7 +169,8 @@ public final class SourceController {
     public func lifetimeAction() -> (action: LifetimeAction, disabledReason: String?)? {
         guard model.capabilities.lifetimeExtension.isOffered, TrioPlusDriverPolicy.allowsOttaiLifetimeRequest,
               model == .ottaiCN || model == .ottaiGlobal else { return nil }
-        let action: LifetimeAction = (bridge?.ottaiLifetimeResultPending ?? false) || state.lifetime?.extensionRecord?.stage == .uncertain
+        // As in xDrip+, only the driver's durable intent makes the next tap read-only.
+        let action: LifetimeAction = XDripDriverBridge.ottaiLifetimeResultPending(model: model, identity: state.identity)
             ? .readResult : .request
         if let record = state.lifetime?.extensionRecord, record.isOpen, record.stage != .uncertain {
             return (action, "A lifetime request is in progress")

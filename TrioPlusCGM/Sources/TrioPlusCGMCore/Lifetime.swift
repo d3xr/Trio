@@ -329,7 +329,7 @@ public struct LifetimePresentation: Equatable, Sendable {
                 ? "parameter read back from the sensor: \(value)" : "parameter read back: \(value) (requested \(days(r.requestedTarget)))"
         case .alreadySatisfied: return "parameter already at or above the target, nothing written"
         case .failed: return "failed: \(r.detail ?? "")"
-        case .uncertain: return "unknown (interrupted); tap Read lifetime request result, nothing is written again"
+        case .uncertain: return "unknown (interrupted); nothing is written again automatically, the result can be read"
         }
     }
 
