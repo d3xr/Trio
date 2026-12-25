@@ -61,6 +61,7 @@ xcode_step() {
   local rc=$?
   local marker="** TEST SUCCEEDED **"
   [ "$kind" = build ] && marker="** BUILD SUCCEEDED **"
+  [ "$kind" = testbuild ] && marker="** TEST BUILD SUCCEEDED **"
   local detail=""
   if [ $rc -eq 0 ] && ! grep -qF "$marker" "$log"; then rc=97; detail="no '$marker' marker"; fi
   if [ $rc -eq 0 ] && [ "$kind" = test ]; then
@@ -135,19 +136,30 @@ for runtime in sorted(devices, reverse=True):
     skip package-tests-simulator "no available iPhone simulator (set SIM_UDID)"
   else
     record "simulator" "$udid"
-    # 4. All package tests (Core, drivers, owner ports, lifetime experiment) on the iOS Simulator, Debug.
-    xcode_step package-tests-simulator test env TEST_RUNNER_TRIOPLUS_REQUIRE_GS1NATIVE=$require_native \
-      xcodebuild -scheme TrioPlusCGM-Package -destination "platform=iOS Simulator,id=$udid" \
-        -derivedDataPath "$derived" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
-        COMPILER_INDEX_STORE_ENABLE=NO test
-    log="$logs/package-tests-simulator.log"
-    if [ -f "$log" ]; then
-      if grep -q 'NSBluetoothAlwaysUsageDescription\|privacy-sensitive data' "$log"; then
-        record "package-tests-cause" "the SwiftPM test runner has no Bluetooth usage description (see HANDOFF)"
+    # 4a. All package test targets compile for the iOS Simulator (plain SwiftPM scheme).
+    xcode_step package-build-for-testing testbuild xcodebuild -scheme TrioPlusCGM-Package \
+      -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO \
+      COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
+    # 4b. Run them inside a host app that declares Bluetooth use (the drivers create CoreBluetooth
+    #     managers; a process without NSBluetoothAlwaysUsageDescription is terminated by iOS).
+    if command -v xcodegen > /dev/null 2>&1; then
+      step test-host-project xcodegen generate --no-env --spec scripts/test-host/project.yml --project "$root/.build/test-host"
+      xcode_step package-tests-simulator test env TEST_RUNNER_TRIOPLUS_REQUIRE_GS1NATIVE=$require_native \
+        xcodebuild -project "$root/.build/test-host/TrioPlusCGMTestHost.xcodeproj" -scheme TrioPlusCGMHostedTests \
+          -destination "platform=iOS Simulator,id=$udid" -derivedDataPath "$root/.build/xcode-hosted" \
+          -parallel-testing-enabled NO CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= \
+          COMPILER_INDEX_STORE_ENABLE=NO test
+      log="$logs/package-tests-simulator.log"
+      if [ -f "$log" ]; then
+        if grep -q 'NSBluetoothAlwaysUsageDescription\|privacy-sensitive data' "$log"; then
+          record "package-tests-cause" "a test process without a Bluetooth usage description was terminated"
+        fi
+        engine=$(grep -Eo 'GS1 engine: [^"]*' "$log" | head -n 1)
+        record "gs1-engine" "${engine:-not reported}"
+        record "skipped-tests" "$(grep -Ec "Test Case .* skipped|Test skipped" "$log")"
       fi
-      engine=$(grep -Eo 'GS1 engine: [^"]*' "$log" | head -n 1)
-      record "gs1-engine" "${engine:-not reported}"
-      record "skipped-tests" "$(grep -Ec "Test Case .* skipped|Test skipped" "$log")"
+    else
+      skip package-tests-simulator "xcodegen not installed (brew install xcodegen); tests only compiled"
     fi
   fi
 
