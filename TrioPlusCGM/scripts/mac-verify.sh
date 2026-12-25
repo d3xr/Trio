@@ -5,6 +5,7 @@
 #   bash TrioPlusCGM/scripts/mac-verify.sh
 #   WITH_GS1NATIVE=1 XDRIP_PLUS_CHECKOUT=/path/to/xdrip-plus bash TrioPlusCGM/scripts/mac-verify.sh
 #   INTEGRATION_ROOT=/path/to/Integration WALNUT_ROOT=/path/to/Walnut bash TrioPlusCGM/scripts/mac-verify.sh
+#   BUILD_TRIO_APP=1 bash TrioPlusCGM/scripts/mac-verify.sh     # also the unified Trio++ app, Release, unsigned
 #
 # Run from the Trio+ checkout root (or anywhere; paths are resolved from this file).
 # Every step's result is decided by its exit status and, for xcodebuild, by the
@@ -18,7 +19,14 @@
 #   SIM_UDID              iOS Simulator to test on (default: first available iPhone)
 #   INTEGRATION_ROOT      Integration checkout: also run `make trio` (app build, ad-hoc signed, Simulator) and `make trio-test`
 #   WALNUT_ROOT           Walnut checkout for Integration (passed through)
-#   MIN_FREE_GB           skip Xcode steps below this free disk space (default 15)
+#   MIN_FREE_GB           skip the package Xcode steps below this free disk space (default 5)
+#   BUILD_TRIO_APP=1      build the Trio app (Trio.xcworkspace, scheme Trio: Trio+ Frosty with Walnut and the
+#                         Trio++ CGM) in Release for a generic iPhone, unsigned, not installed; keeps Trio.app and
+#                         a manifest in .build/artifacts/<UTC>. Needs initialized submodules (see below).
+#   APP_MIN_FREE_GB       skip the app build below this free space (default 12; estimate for submodule-free
+#                         DerivedData plus Swift packages; the actual need is only known after a first build)
+#   KEEP_DERIVED=1        keep this script's DerivedData between steps (default: removed after each heavy
+#                         step to fit small disks; only directories under TrioPlusCGM/.build are removed)
 set -u
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -84,9 +92,16 @@ xcode_step() {
 echo "Trio++ CGM mac checks — logs in $logs"
 xcodebuild -version > "$logs/xcode-version.log" 2>&1 && record "xcode" "$(head -n 1 "$logs/xcode-version.log")"
 
+free_space_gb() { df -g "$root" | awk 'NR==2 {print $4}'; }
+# Removes only this script's own build products.
+clean_derived() {
+  [ "${KEEP_DERIVED:-0}" = 1 ] && return 0
+  rm -rf "$root/.build/xcode" "$root/.build/xcode-hosted" "$root/.build/xcode-app"
+}
+
 # 0. Disk space: Xcode steps need several GB of derived data.
-free_gb=$(df -g "$root" | awk 'NR==2 {print $4}')
-min_gb=${MIN_FREE_GB:-15}
+free_gb=$(free_space_gb)
+min_gb=${MIN_FREE_GB:-5}
 heavy=1
 if [ -n "$free_gb" ] && [ "$free_gb" -lt "$min_gb" ]; then
   heavy=0
@@ -103,6 +118,9 @@ else
   step provenance python3 -I scripts/check_provenance.py
   skip owner-test-port "XDRIP_PLUS_CHECKOUT not set"
 fi
+
+# 1b. Dosing, pump-safety and reading-admission code is unchanged against the stage baseline.
+step safety-unchanged python3 -I scripts/check_safety_unchanged.py ${WALNUT_ROOT:+--walnut "$WALNUT_ROOT"}
 
 # 2. GS1Native: installed copy must match the lock exactly.
 require_native=0
@@ -162,6 +180,7 @@ for runtime in sorted(devices, reverse=True):
       skip package-tests-simulator "xcodegen not installed (brew install xcodegen); tests only compiled"
     fi
   fi
+  clean_derived
 
   # 5. Release build for a device (not signed, not installed): the lifetime experiment and the
   #    Debug transport seams must not exist in it.
@@ -176,6 +195,7 @@ for runtime in sorted(devices, reverse=True):
   else
     skip release-seams "Release object not found"
   fi
+  clean_derived
 
   # 6. Trio app with the module (Integration host): Simulator build, ad-hoc signature only, and host tests.
   if [ -n "${INTEGRATION_ROOT:-}" ]; then
@@ -189,6 +209,41 @@ for runtime in sorted(devices, reverse=True):
   fi
 else
   skip xcode "low disk space"
+fi
+
+# 7. The unified Trio++ app: Trio+ Frosty target with Walnut and the Trio++ CGM, Release, generic iPhone,
+#    not signed, not installed. The .app and its manifest are kept as the build artifact.
+if [ "${BUILD_TRIO_APP:-0}" = 1 ]; then
+  app_min=${APP_MIN_FREE_GB:-12}
+  free_gb=$(free_space_gb)
+  missing=$(git -C "$trio_root" submodule status 2> /dev/null | grep -c '^-' || true)
+  if [ "$missing" != 0 ]; then
+    skip trio-app-release "$missing submodule(s) not initialized. Walnut from the local checkout, no network: git -C \"$trio_root\" submodule init && git -C \"$trio_root\" config submodule.Walnut.url \"\${WALNUT_ROOT:-<Walnut 5617406>}\" && git -C \"$trio_root\" -c protocol.file.allow=always submodule update Vendor/Walnut; the others (LoopKit and the device kits, pinned by Trio+) need their sources: git -C \"$trio_root\" submodule update --init --recursive"
+  elif [ -n "$free_gb" ] && [ "$free_gb" -lt "$app_min" ]; then
+    skip trio-app-release "only ${free_gb} GB free (< ${app_min}); set APP_MIN_FREE_GB to try anyway"
+  else
+    if [ -e Vendor/GS1Native ]; then record "trio-app-gs1native" "present (GS1 glucose available)"
+    else record "trio-app-gs1native" "absent: the app builds with the fallback; GS1 shows no glucose"; fi
+    xcode_step trio-app-release build xcodebuild -workspace "$trio_root/Trio.xcworkspace" -scheme Trio \
+      -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$root/.build/xcode-app" \
+      -clonedSourcePackagesDirPath "$root/.build/spm-packages" -onlyUsePackageVersionsFromResolvedFile \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= \
+      PROVISIONING_PROFILE_SPECIFIER= COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf \
+      ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
+    app=$(find "$root/.build/xcode-app/Build/Products/Release-iphoneos" -maxdepth 1 -name 'Trio.app' 2> /dev/null | head -n 1)
+    if [ -n "$app" ]; then
+      out="$root/.build/artifacts/$(date -u +%Y%m%dT%H%M%SZ)"
+      mkdir -p "$out" && ditto "$app" "$out/Trio.app"
+      step trio-app-manifest python3 -I scripts/app_manifest.py --app "$out/Trio.app" --trio-root "$trio_root" \
+        --output "$out/manifest.json"
+      record "trio-app-artifact" "$out/Trio.app (unsigned; not installed)"
+    else
+      skip trio-app-manifest "no Trio.app produced"
+    fi
+    clean_derived
+  fi
+else
+  skip trio-app-release "BUILD_TRIO_APP not set"
 fi
 
 echo
