@@ -26,6 +26,7 @@ final class PluginSource: GlucoseSource {
     }
 
     var cgmHasValidSensorSession: Bool = false
+    private var trioPlusSensorKey: (id: String, start: Date?)?
 
     init(glucoseStorage: GlucoseStorage, glucoseManager: FetchGlucoseManager, deviceLogStore: DeviceLogStore) {
         self.glucoseStorage = glucoseStorage
@@ -34,10 +35,36 @@ final class PluginSource: GlucoseSource {
         sourceGeneration = glucoseManager.activeSourceGeneration
 
         cgmManager = glucoseManager.cgmManager
+        if let source = cgmManager as? TrioPlusCGMManager {
+            let session = source.stateSnapshot.session
+            trioPlusSensorKey = (session.sensorIdentifier, session.sensorStart)
+        }
         cgmManager?.delegateQueue = processQueue
         cgmManager?.cgmManagerDelegate = self
         // didSet doesn't fire from the defining class's own init.
         publishCGMStatus()
+    }
+
+    private func syncTrioPlusSensorSessionIfNeeded(_ manager: CGMManager, in fetchManager: FetchGlucoseManager) {
+        dispatchPrecondition(condition: .onQueue(processQueue))
+        guard let source = manager as? TrioPlusCGMManager else { return }
+        let session = source.stateSnapshot.session
+        let current = (id: session.sensorIdentifier, start: session.sensorStart)
+        guard let previous = trioPlusSensorKey else {
+            trioPlusSensorKey = current
+            if let start = current.start { fetchManager.startCGMSensorSession(startedAt: start) }
+            return
+        }
+        let sessionReplaced = previous.id != current.id || (previous.start != nil && previous.start != current.start)
+        trioPlusSensorKey = current
+        if sessionReplaced {
+            info(.cgm, "Trio++ sensor session changed; resetting calibrations and UKF state")
+            fetchManager.removeCalibrations()
+            BaseFetchGlucoseManager.notifySensorChange()
+        }
+        if previous.start != current.start, let start = current.start {
+            fetchManager.startCGMSensorSession(startedAt: start)
+        }
     }
 
     private func isCurrentActiveSource(for manager: CGMManager? = nil, in fetchManager: FetchGlucoseManager) -> Bool {
@@ -174,7 +201,8 @@ extension PluginSource: CGMManagerDelegate {
 
     /// Trio's watch reads a CGM itself from its shared configuration (`WatchCGMHost`), so the CGM may offer
     /// Read on Apple Watch.
-    func supportsWatchDirectRead(for _: CGMManager) -> Bool { true }
+    /// Trio++ CGM sources have no watch driver and stay phone-only while experimental.
+    func supportsWatchDirectRead(for manager: CGMManager) -> Bool { !(manager is TrioPlusCGMManager) }
 
     func cgmManagerWantsDeletion(_ manager: CGMManager) async {
         info(.cgm, "CGM \(manager.pluginIdentifier) requested removal")
@@ -190,10 +218,19 @@ extension PluginSource: CGMManagerDelegate {
             dispatchPrecondition(condition: .onQueue(self.processQueue))
             guard let fetchManager = self.glucoseManager,
                   self.isCurrentActiveSource(for: manager, in: fetchManager) else { return }
+            self.syncTrioPlusSensorSessionIfNeeded(manager, in: fetchManager)
 
             switch self.readCGMResult(readingResult: readingResult) {
             case let .success(glucose):
-                fetchManager.newGlucoseFromCgmManager(newGlucose: glucose, expectedGeneration: expectedGeneration)
+                if let source = manager as? TrioPlusCGMManager, case let .newData(samples) = readingResult {
+                    guard source.owns(samples) else { return }
+                    fetchManager.newGlucoseFromCgmManager(
+                        newGlucose: glucose, expectedGeneration: expectedGeneration,
+                        stillCurrent: { [weak source] in source?.owns(samples) == true }
+                    )
+                } else {
+                    fetchManager.newGlucoseFromCgmManager(newGlucose: glucose, expectedGeneration: expectedGeneration)
+                }
             case let .failure(error):
                 debug(.cgm, "CGM reading not usable: \(error.localizedDescription)")
             }
@@ -247,8 +284,11 @@ extension PluginSource: CGMManagerDelegate {
                 return
             }
             guard self.isCurrentActiveSource(for: cgmManager, in: fetchGlucoseManager) else { return }
-            // Adjust app-specific NS Upload setting value when CGM setting is changed
-            fetchGlucoseManager.settingsManager.settings.uploadGlucose = cgmManager.shouldSyncToRemoteService
+            self.syncTrioPlusSensorSessionIfNeeded(cgmManager, in: fetchGlucoseManager)
+            // Trio++ has a Syai opt-in, but no independent Nightscout preference.
+            if !(cgmManager is TrioPlusCGMManager) {
+                fetchGlucoseManager.settingsManager.settings.uploadGlucose = cgmManager.shouldSyncToRemoteService
+            }
 
             fetchGlucoseManager.updateGlucoseSource(
                 cgmGlucoseSourceType: fetchGlucoseManager.settingsManager.settings.cgm,
@@ -334,6 +374,13 @@ extension PluginSource: CGMManagerDelegate {
                 sensorActivatedAt = cgmTransmitterManager.state.activatedAt
                 sensorStartDate = cgmTransmitterManager.state.activatedAt
                 sensorTransmitterID = cgmTransmitterManager.state.mac
+            } else if let trioPlusManager = cgmManager as? TrioPlusCGMManager {
+                // Only a start reported by the sensor itself, never the time a button was pressed.
+                // Snapshot: this runs on processQueue while the controller lives on main.
+                let session = trioPlusManager.stateSnapshot.session
+                sensorActivatedAt = session.sensorStart
+                sensorStartDate = session.sensorStart
+                sensorTransmitterID = session.sensorIdentifier
             }
 
             // isDisplayOnly means "shifted for visual consistency after calibration"

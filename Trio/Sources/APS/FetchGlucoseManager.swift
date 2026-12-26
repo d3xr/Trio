@@ -21,6 +21,7 @@ protocol FetchGlucoseManager: SourceInfoProvider {
     func removeCalibrations()
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose])
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?)
+    func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?, stillCurrent: @escaping () -> Bool)
     /// Pulls fresh readings from a non-BLE CGM source (e.g. Nightscout) when woken
     /// by a pump BLE heartbeat, bounded by a timeout so pump reads are never stalled.
     func fetchGlucoseForPumpHeartbeat() async
@@ -67,6 +68,11 @@ extension FetchGlucoseManager {
         await deleteGlucoseSource()
     }
 
+    func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?, stillCurrent: @escaping () -> Bool) {
+        guard stillCurrent() else { return }
+        newGlucoseFromCgmManager(newGlucose: newGlucose, expectedGeneration: expectedGeneration)
+    }
+
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration _: UInt64?) {
         newGlucoseFromCgmManager(newGlucose: newGlucose)
     }
@@ -76,6 +82,9 @@ extension FetchGlucoseManager {
 private actor GlucosePipelineGate {
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    #if DEBUG
+        var pendingCount: Int { waiters.count }
+    #endif
 
     func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
         if busy {
@@ -145,6 +154,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
 
     /// Enforce mutual exclusion on calls to glucoseStoreAndHeartDecision without blocking threads.
     private let glucosePipelineGate = GlucosePipelineGate()
+    #if DEBUG
+        func pendingGlucoseBatchesForTesting() async -> Int { await glucosePipelineGate.pendingCount }
+    #endif
     private static let heartbeatGlucoseFetchTimeout: TimeInterval = 12
 
     var activeSourceGeneration: UInt64 { currentSourceGeneration() }
@@ -208,6 +220,7 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         guard let cgmManager = cgmManager else {
             return true
         }
+        if cgmManager is TrioPlusCGMManager { return settingsManager.settings.uploadGlucose }
         return cgmManager.shouldSyncToRemoteService
     }
 
@@ -278,20 +291,26 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     }
 
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?) {
-        let generation = expectedGeneration ?? currentSourceGeneration()
-        guard currentSourceGeneration() == generation else { return }
-        Task { await storeCGMGlucose(newGlucose, generation: generation) }
+        newGlucoseFromCgmManager(newGlucose: newGlucose, expectedGeneration: expectedGeneration, stillCurrent: { true })
     }
 
-    func storeCGMGlucose(_ newGlucose: [BloodGlucose], generation: UInt64) async {
+    // A sensor session may change without replacing the CGM manager while this batch waits.
+    func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?, stillCurrent: @escaping () -> Bool) {
+        let generation = expectedGeneration ?? currentSourceGeneration()
+        guard currentSourceGeneration() == generation, stillCurrent() else { return }
+        Task { await storeCGMGlucose(newGlucose, generation: generation, stillCurrent: stillCurrent) }
+    }
+
+    func storeCGMGlucose(_ newGlucose: [BloodGlucose], generation: UInt64, stillCurrent: @escaping () -> Bool = { true }) async {
         await glucosePipelineGate.withLock {
-            guard currentSourceGeneration() == generation else { return }
+            guard currentSourceGeneration() == generation, stillCurrent() else { return }
             let syncDate = glucoseStorage.syncDate()
             do {
                 try await glucoseStoreAndHeartDecision(
                     syncDate: syncDate,
                     glucose: newGlucose,
-                    generation: generation
+                    generation: generation,
+                    stillCurrent: stillCurrent
                 )
             } catch {
                 debug(.pump, "Failed to store glucose from CGM manager: \(error)")
@@ -466,8 +485,10 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         guard let cgmM = snapshot.manager,
               persistManager(ManagerWrite(cgmM, generation: snapshot.generation)) else { return }
 
-        // sync with upload glucose
-        settingsManager.settings.uploadGlucose = cgmM.shouldSyncToRemoteService
+        // The user controls Nightscout upload in Trio when the plugin has no such switch.
+        if !(cgmM is TrioPlusCGMManager) {
+            settingsManager.settings.uploadGlucose = cgmM.shouldSyncToRemoteService
+        }
     }
 
     private func updateManagerUnits(_ manager: CGMManagerUI?) {
@@ -577,12 +598,14 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         syncDate: Date,
         glucose: [BloodGlucose],
         generation: UInt64,
-        triggerHeartbeat: Bool = true
+        triggerHeartbeat: Bool = true,
+        stillCurrent: () -> Bool = { true }
     ) async throws {
+        func isCurrent() -> Bool { currentSourceGeneration() == generation && stillCurrent() }
         // calibration add if required only for sensor
         let newGlucose = overcalibrate(entries: glucose.filter { $0.sgv != nil })
         // A swap during syncDate() or calibration must not mix two sensors.
-        guard currentSourceGeneration() == generation else { return }
+        guard isCurrent() else { return }
 
         var filteredByDate: [BloodGlucose] = []
         var filtered: [BloodGlucose] = []
@@ -598,9 +621,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         let calibrations = glucose.filter { $0.mbg != nil }
         if calibrations.isNotEmpty {
             debug(.cgm, "Storing \(calibrations.count) calibrations")
-            guard currentSourceGeneration() == generation else { return }
+            guard isCurrent() else { return }
             try await glucoseStorage.storeGlucose(calibrations)
-            guard currentSourceGeneration() == generation else { return }
+            guard isCurrent() else { return }
         }
 
         guard newGlucose.isNotEmpty else {
@@ -611,12 +634,12 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         if backfillGlucose.isNotEmpty {
             debug(.cgm, "Backfilling \(backfillGlucose.count) glucose readings")
             do {
-                guard currentSourceGeneration() == generation else { return }
+                guard isCurrent() else { return }
                 try await glucoseStorage.backfillGlucose(backfillGlucose)
             } catch {
                 warning(.cgm, "Backfilling glucose failed", error: error)
             }
-            guard currentSourceGeneration() == generation else { return }
+            guard isCurrent() else { return }
         }
 
         filteredByDate = newGlucose.filter { $0.dateString > syncDate }
@@ -634,10 +657,10 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         debug(.cgm, "Storing \(filtered.count) new glucose readings")
 
         // Let an in-flight write finish. Do not start another side effect for
-        // a source that was replaced while storage was suspended.
-        guard currentSourceGeneration() == generation else { return }
+        // a source or sensor session that was replaced while storage was suspended.
+        guard isCurrent() else { return }
         try await glucoseStorage.storeGlucose(filtered)
-        guard currentSourceGeneration() == generation else { return }
+        guard isCurrent() else { return }
 
         if settingsManager.settings.smoothGlucose {
             let smoothingContext = CoreDataStack.shared.newTaskContext()
@@ -647,17 +670,17 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
 
         // Read timing from the same generation, including after smoothing.
         let snapshot = sourceSnapshot
-        guard snapshot.generation == generation else { return }
+        guard snapshot.generation == generation, stillCurrent() else { return }
         let interval = snapshot.manager?.expectedGlucoseSampleInterval
         let lastReadingDate = filtered.map(\.dateString).max()
-        guard currentSourceGeneration() == generation else { return }
+        guard isCurrent() else { return }
         deviceDataManager.updatePumpBLEHeartbeat(
             lastCGMReadingDate: lastReadingDate,
             expectedCGMReadingInterval: interval
         )
 
         if triggerHeartbeat {
-            guard currentSourceGeneration() == generation else { return }
+            guard isCurrent() else { return }
             deviceDataManager.heartbeat(date: Date())
         }
 
