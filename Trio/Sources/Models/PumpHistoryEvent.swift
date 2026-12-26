@@ -6,6 +6,9 @@ struct PumpHistoryEvent: JSON, Equatable, Identifiable {
     let timestamp: Date
     let amount: Decimal?
     let duration: Int?
+    // Precise interval of a completed basal when the store recorded both endpoints.
+    // Local export snapshot only. Keep the existing JSON contract.
+    private(set) var deliveryInterval: TimeInterval? = nil
     let durationMin: Int?
     let rate: Decimal?
     let temp: TempType?
@@ -27,6 +30,7 @@ struct PumpHistoryEvent: JSON, Equatable, Identifiable {
         timestamp: Date,
         amount: Decimal? = nil,
         duration: Int? = nil,
+        deliveryInterval: TimeInterval? = nil,
         durationMin: Int? = nil,
         rate: Decimal? = nil,
         temp: TempType? = nil,
@@ -47,6 +51,7 @@ struct PumpHistoryEvent: JSON, Equatable, Identifiable {
         self.timestamp = timestamp
         self.amount = amount
         self.duration = duration
+        self.deliveryInterval = deliveryInterval
         self.durationMin = durationMin
         self.rate = rate
         self.temp = temp

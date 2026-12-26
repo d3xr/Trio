@@ -586,27 +586,38 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
             (results as? [TDDStored])?.first?.total as? Decimal
         }
 
-        // Suggested / Enacted
+        // A pending closed-loop decision must not be sent as a suggestion
+        // after switching to open loop. Only the matching role can receipt it.
+        let mode = settingsManager.settings.dosingMode
         async let enactedDeterminationID = determinationStorage
-            .fetchLastDeterminationObjectID(predicate: NSPredicate.enactedDeterminationsNotYetUploadedToNightscout)
+            .fetchLastDeterminationObjectID(predicate: Self.enactedUploadPredicate(for: mode))
         async let suggestedDeterminationID = determinationStorage
-            .fetchLastDeterminationObjectID(predicate: NSPredicate.suggestedDeterminationsNotYetUploadedToNightscout)
+            .fetchLastDeterminationObjectID(predicate: Self.suggestedUploadPredicate)
 
         // OpenAPS Status
         async let fetchedBattery = fetchBattery()
         async let fetchedIOBEntry = storage.retrieveAsync(OpenAPS.Monitor.iob, as: [IOBEntry].self)
         async let fetchedPumpStatus = pumpStatusForUpload()
 
-        var (fetchedEnactedDetermination, fetchedSuggestedDetermination) = try await (
-            determinationStorage.getOrefDeterminationNotYetUploadedToNightscout(enactedDeterminationID),
-            determinationStorage.getOrefDeterminationNotYetUploadedToNightscout(suggestedDeterminationID)
+        let (enactedIDs, suggestedIDs) = try await (enactedDeterminationID, suggestedDeterminationID)
+        let (readEnacted, readSuggested) = await (
+            determinationStorage.getOrefDeterminationNotYetUploadedToNightscout(enactedIDs),
+            determinationStorage.getOrefDeterminationNotYetUploadedToNightscout(suggestedIDs)
         )
+        // A row can change role between the object-ID query and its read.
+        let originalEnacted = mode.automation != .off && readEnacted?.received == true ? readEnacted : nil
+        let fetchedSuggestedDetermination = readSuggested?.received == false ? readSuggested : nil
+        var fetchedEnactedDetermination = originalEnacted
 
         // Guard to ensure both determinations are not nil
         guard fetchedEnactedDetermination != nil || fetchedSuggestedDetermination != nil else {
             debug(.nightscout, "Device status upload skipped: no new determination")
             return
         }
+
+        // The recommendation parser expects the original mg/dL reason.
+        // Payload localization below must never affect its inputs.
+        let recommendation = Self.recommendationSource(suggested: fetchedSuggestedDetermination, enacted: originalEnacted)
 
         // Unwrap fetchedSuggestedDetermination and manipulate the timestamp field to ensure deliverAt and timestamp for a suggestion truly match!
         var modifiedSuggestedDetermination = fetchedSuggestedDetermination
@@ -625,14 +636,7 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
             suggestion.reason = injectTDD(into: suggestion.reason, tdd: tdd)
             suggestion.tdd = tdd
 
-            // Check whether the last suggestion that was uploaded is the same that is fetched again when we are attempting to upload the enacted determination
-            // Apparently we are too fast; so the flag update is not fast enough to have the predicate filter last suggestion out
-            // If this check is truthy, set suggestion to nil so it's not uploaded again
-            if let lastSuggested = lastSuggestedDetermination, lastSuggested.deliverAt == suggestion.deliverAt {
-                modifiedSuggestedDetermination = nil
-            } else {
-                modifiedSuggestedDetermination = suggestion
-            }
+            modifiedSuggestedDetermination = suggestion
         }
 
         if var enacted = fetchedEnactedDetermination {
@@ -654,7 +658,7 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
         // Calculate recommended bolus
         var recommendedBolus: Decimal = 0
 
-        if let latest = fetchedSuggestedDetermination ?? fetchedEnactedDetermination {
+        if let latest = recommendation {
             let minPredBG = latest.minPredBGFromReason ?? 0
             let simulatedCOB: Int16? = latest.cob.map { Int16(truncating: NSDecimalNumber(decimal: $0)) }
 
@@ -677,16 +681,18 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
         // Gather all relevant data for OpenAPS Status
         let iob = await fetchedIOBEntry
 
-        let suggestedToUpload = modifiedSuggestedDetermination ?? lastSuggestedDetermination
+        let suggestedToUpload = Self.statusSuggestion(
+            mode: mode, pending: modifiedSuggestedDetermination, cached: lastSuggestedDetermination, enacted: fetchedEnactedDetermination
+        )
         let enactedToUpload = fetchedEnactedDetermination ?? lastEnactedDetermination
 
         let openapsStatus = OpenAPSStatus(
             iob: iob?.first,
             suggested: suggestedToUpload,
-            enacted: settingsManager.settings.dosingMode.automation != .off ? enactedToUpload : nil,
+            enacted: mode.automation != .off ? enactedToUpload : nil,
             version: Bundle.main.releaseVersionNumber ?? "Unknown",
             recommendedBolus: recommendedBolus,
-            dosingMode: settingsManager.settings.dosingMode.rawValue,
+            dosingMode: mode.rawValue,
             iobForecast: iob.flatMap { $0.count > 1 ? NightscoutIOBForecast($0) : nil }
         )
 
@@ -723,43 +729,123 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
         )
 
         do {
+            // A reappearing older row must not replace the current forecast
+            // after a newer decision has already been uploaded, even on restart.
+            guard try await Self.isCurrentForecast(recommendation?.deliverAt, stack: .shared),
+                  settingsManager.settings.dosingMode == mode else { return }
             try await nightscout.uploadDeviceStatus(status)
             info(.nightscout, "Device status uploaded")
 
-            if let enacted = fetchedEnactedDetermination {
-                await updateOrefDeterminationAsUploaded([enacted])
-                debug(.nightscout, "Enacted determination marked as uploaded")
-            }
-
-            if let suggested = fetchedSuggestedDetermination {
-                await updateOrefDeterminationAsUploaded([suggested])
-                debug(.nightscout, "Suggested determination marked as uploaded")
-            }
-
-            if let lastEnactedDetermination = fetchedEnactedDetermination {
-                self.lastEnactedDetermination = lastEnactedDetermination
-            }
-
-            if let lastSuggestedDetermination = fetchedSuggestedDetermination {
-                self.lastSuggestedDetermination = lastSuggestedDetermination
-            }
+            await Self.acknowledgeDeterminations(
+                in: status.openaps,
+                enacted: DeterminationUpload(objectID: enactedIDs.first, source: originalEnacted, payload: fetchedEnactedDetermination),
+                suggested: DeterminationUpload(
+                    objectID: suggestedIDs.first, source: fetchedSuggestedDetermination, payload: modifiedSuggestedDetermination
+                ),
+                stack: .shared
+            )
+            if let enacted = status.openaps.enacted { lastEnactedDetermination = enacted }
+            if let suggested = status.openaps.suggested { lastSuggestedDetermination = suggested }
         } catch {
             warning(.nightscout, "Device status upload failed", error: error)
         }
     }
 
-    private func updateOrefDeterminationAsUploaded(_ determination: [Determination]) async {
-        let context = CoreDataStack.shared.newTaskContext()
-        context.name = "updateOrefDeterminationAsUploaded"
-        await context.perform {
-            let ids = determination.map(\.id) as NSArray
-            let fetchRequest: NSFetchRequest<OrefDetermination> = OrefDetermination.fetchRequest()
-            fetchRequest.predicate = NSPredicate(format: "id IN %@", ids)
+    static func isCurrentForecast(_ delivery: Date?, stack: CoreDataStack) async throws -> Bool {
+        guard let delivery else { return false }
+        let context = stack.newTaskContext()
+        return try await context.perform {
+            let request = OrefDetermination.fetchRequest() as NSFetchRequest<OrefDetermination>
+            request.predicate = NSPredicate(format: "deliverAt > %@", delivery as NSDate)
+            request.fetchLimit = 1
+            request.includesPropertyValues = false
+            return try context.fetch(request).isEmpty
+        }
+    }
 
+    static func recommendationSource(suggested: Determination?, enacted: Determination?) -> Determination? {
+        [suggested, enacted].compactMap { $0 }.max {
+            ($0.deliverAt ?? .distantPast) < ($1.deliverAt ?? .distantPast)
+        }
+    }
+
+    static func enactedUploadPredicate(for mode: DosingMode) -> NSPredicate {
+        mode.automation == .off ? NSPredicate(value: false) : .enactedDeterminationsNotYetUploadedToNightscout
+    }
+
+    static var suggestedUploadPredicate: NSPredicate {
+        NSCompoundPredicate(andPredicateWithSubpredicates: [
+            NSPredicate.suggestedDeterminationsNotYetUploadedToNightscout,
+            NSPredicate(format: "enacted == NO OR enacted == nil")
+        ])
+    }
+
+    static func statusSuggestion(
+        mode: DosingMode, pending: Determination?, cached: Determination?, enacted: Determination?
+    ) -> Determination? {
+        guard mode.automation != .off, var forecast = enacted, forecast.received == true,
+              let delivery = forecast.deliverAt else { return pending }
+        if let pending, (pending.deliverAt ?? .distantPast) >= delivery { return pending }
+        if let paired = pairedSuggestion(cached, for: forecast) { return paired }
+        // Confirmation may precede the first upload. Preserve that cycle's
+        // forecast with the suggestion timestamp, as in the original payload.
+        // This projection cannot acknowledge a different pending suggestion.
+        forecast.timestamp = delivery
+        return forecast
+    }
+
+    static func pairedSuggestion(_ cached: Determination?, for enacted: Determination?) -> Determination? {
+        guard let cached, let enacted, cached.received == false, enacted.received == true,
+              let id = cached.id, id == enacted.id, cached.deliverAt == enacted.deliverAt else { return nil }
+        return cached
+    }
+
+    struct DeterminationUpload {
+        let objectID: NSManagedObjectID
+        let source: Determination
+        let payload: Determination
+
+        init?(objectID: NSManagedObjectID?, source: Determination?, payload: Determination?) {
+            guard let objectID, let source, let payload else { return nil }
+            self.objectID = objectID
+            self.source = source
+            self.payload = payload
+        }
+
+        func matches(_ row: OrefDetermination) -> Bool {
+            // Compare against the source, before normalizing the suggestion's
+            // timestamp to deliverAt, converting units and appending TDD.
+            guard let id = source.id, row.id == id, row.objectID == objectID,
+                  row.enacted == source.received, row.timestamp == source.timestamp,
+                  row.deliverAt == source.deliverAt, (row.reason ?? "") == source.reason,
+                  row.smbToDeliver?.decimalValue == source.units,
+                  (row.rate?.decimalValue ?? 0) == source.rate,
+                  (row.duration?.decimalValue ?? 0) == source.duration else { return false }
+            return !row.isUploadedToNS
+        }
+    }
+
+    static func acknowledgeDeterminations(
+        in status: OpenAPSStatus, enacted: DeterminationUpload?, suggested: DeterminationUpload?, stack: CoreDataStack
+    ) async {
+        // A cached fallback, or an enacted decision also returned by the
+        // suggestion query, must not acknowledge an omitted enacted payload.
+        var sent: [DeterminationUpload] = []
+        if let enacted, enacted.source.received == true, status.enacted == enacted.payload { sent.append(enacted) }
+        if let suggested, suggested.source.received == false, status.suggested == suggested.payload { sent.append(suggested) }
+        guard !sent.isEmpty else { return }
+        let context = stack.newTaskContext()
+        context.name = "updateOrefDeterminationAsUploaded"
+        await context.perform { [sent] in
+            BaseAPSManager.determinationCommitLock.lock()
+            defer { BaseAPSManager.determinationCommitLock.unlock() }
+            // A concurrent edit between the comparison and save must win.
+            context.mergePolicy = NSErrorMergePolicy
             do {
-                let results = try context.fetch(fetchRequest)
-                for result in results {
-                    result.isUploadedToNS = true
+                for upload in sent {
+                    guard let row = try? context.existingObject(with: upload.objectID) as? OrefDetermination,
+                          upload.matches(row) else { continue }
+                    row.isUploadedToNS = true
                 }
 
                 guard context.hasChanges else { return }

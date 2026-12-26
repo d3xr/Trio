@@ -93,6 +93,14 @@ final class BasePumpHistoryStorage: PumpHistoryStorage, Injectable {
         // on constraint conflicts the persisted row wins: finalized rows never change
         context.mergePolicy = NSMergeByPropertyStoreTrumpMergePolicy
         return try await context.perform {
+            // A correction can update only the child row, with the parent's
+            // pending flag already false. Serialize its commit with receipts.
+            var notify = false
+            PumpEventStored.doseCommitLock.lock()
+            defer {
+                PumpEventStored.doseCommitLock.unlock()
+                if notify { self.updateSubject.send(()) }
+            }
             // upsert candidates: dose syncIdentifier, timestamp+type as fallback
             // LoopKit derives dose.syncIdentifier from raw; empty raw must not become a shared identity
             func stableIdentity(_ event: NewPumpEvent) -> String? {
@@ -257,7 +265,7 @@ final class BasePumpHistoryStorage: PumpHistoryStorage, Injectable {
                 guard context.hasChanges else { return purgedUploadedIds }
                 try context.save()
 
-                self.updateSubject.send(())
+                notify = true
                 debug(.storage, "Stored pump events")
             } catch let error as NSError {
                 warning(.storage, "Storing pump events failed", error: error)
@@ -669,37 +677,7 @@ final class BasePumpHistoryStorage: PumpHistoryStorage, Injectable {
                 throw CoreDataError.fetchError(function: #function, file: #file)
             }
 
-            return fetchedPumpEvents.map { event in
-                switch event.type {
-                case PumpEvent.bolus.rawValue:
-                    return PumpHistoryEvent(
-                        id: event.id ?? UUID().uuidString,
-                        type: .bolus,
-                        timestamp: event.timestamp ?? Date(),
-                        amount: event.bolus?.amount as Decimal?,
-                        isExternal: event.bolus?.isExternal ?? false,
-                        insulinType: event.insulinType
-                    )
-                case PumpEvent.tempBasal.rawValue:
-                    if let id = event.id, let timestamp = event.timestamp, let tempBasal = event.tempBasal,
-                       let tempBasalRate = tempBasal.rate
-                    {
-                        return PumpHistoryEvent(
-                            id: id,
-                            type: .tempBasal,
-                            timestamp: timestamp,
-                            amount: tempBasalRate as Decimal,
-                            duration: Int(tempBasal.duration),
-                            deliveredUnits: tempBasal.deliveredUnits as Decimal?,
-                            insulinType: event.insulinType
-                        )
-                    } else {
-                        return nil
-                    }
-                default:
-                    return nil
-                }
-            }.compactMap { $0 }
+            return fetchedPumpEvents.compactMap { $0.insulinUploadEvent(for: .health) }
         }
     }
 
@@ -720,40 +698,7 @@ final class BasePumpHistoryStorage: PumpHistoryStorage, Injectable {
                 throw CoreDataError.fetchError(function: #function, file: #file)
             }
 
-            return fetchedPumpEvents.map { event in
-                switch event.type {
-                case PumpEvent.bolus.rawValue:
-                    return PumpHistoryEvent(
-                        id: event.id ?? UUID().uuidString,
-                        type: .bolus,
-                        timestamp: event.timestamp ?? Date(),
-                        amount: event.bolus?.amount as Decimal?,
-                        isSMB: event.bolus?.isSMB ?? true,
-                        isExternal: event.bolus?.isExternal ?? false,
-                        programmedAmount: event.bolus?.programmedAmount as Decimal?,
-                        insulinType: event.insulinType
-                    )
-                case PumpEvent.tempBasal.rawValue:
-                    if let id = event.id, let timestamp = event.timestamp, let tempBasal = event.tempBasal,
-                       let tempBasalRate = tempBasal.rate
-                    {
-                        return PumpHistoryEvent(
-                            id: id,
-                            type: .tempBasal,
-                            timestamp: timestamp,
-                            amount: tempBasalRate as Decimal,
-                            duration: Int(tempBasal.duration),
-                            deliveredUnits: tempBasal.deliveredUnits as Decimal?,
-                            insulinType: event.insulinType
-                        )
-                    } else {
-                        return nil
-                    }
-
-                default:
-                    return nil
-                }
-            }.compactMap { $0 }
+            return fetchedPumpEvents.compactMap { $0.insulinUploadEvent(for: .tidepool) }
         }
     }
 }
@@ -785,6 +730,120 @@ extension PumpEventType {
         case .replaceComponent: return nil
         case .timeZoneSync: return nil
         @unknown default: return nil
+        }
+    }
+}
+
+extension PumpEventStored {
+    enum InsulinDestination { case health, tidepool }
+
+    // Only held within synchronous context.perform closures, never for network IO.
+    static let doseCommitLock = NSLock()
+
+    struct BasalUpload {
+        let event: PumpHistoryEvent
+        let end: Date
+        let requested: Bool
+
+        var units: Double {
+            if let delivered = event.deliveredUnits { return Double(delivered) }
+            return end.timeIntervalSince(event.timestamp) / 3600 * Double(event.amount ?? 0)
+        }
+    }
+
+    /// Anchor to the batch, not a second moving 24-hour cutoff. Only the
+    /// nearest earlier time group can overlap the first requested basal.
+    static func basalTimeline(for events: [PumpHistoryEvent], in context: NSManagedObjectContext) throws -> [PumpEventStored] {
+        guard let start = events.filter({ $0.type == .tempBasal }).map(\.timestamp).min() else { return [] }
+        let request = PumpEventStored.fetchRequest()
+        let eligible = NSPredicate(
+            format: "id != nil AND type == %@ AND isMutable == NO AND tempBasal.isScheduledBasal == NO AND tempBasal.rate != nil",
+            PumpEventStored.EventType.tempBasal.rawValue
+        )
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            eligible, NSPredicate(format: "timestamp < %@", start as NSDate)
+        ])
+        request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: false)]
+        request.fetchLimit = 1
+        let first = try context.fetch(request).first?.timestamp ?? start
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            eligible, NSPredicate(format: "timestamp >= %@", first as NSDate)
+        ])
+        request.sortDescriptors = [NSSortDescriptor(key: "timestamp", ascending: true)]
+        request.fetchLimit = 0
+        request.relationshipKeyPathsForPrefetching = ["tempBasal"]
+        return try context.fetch(request)
+    }
+
+    /// Build exactly one sample per ID before reserving versions. A late upload
+    /// of A must respect a known B even if B was sent in an earlier batch.
+    /// Call on the rows' own context, with the timeline in ascending order.
+    static func basalUploads(
+        for requested: [PumpHistoryEvent], in timeline: [PumpEventStored], to destination: InsulinDestination
+    ) -> [BasalUpload] {
+        let byID = Dictionary(grouping: requested.filter { $0.type == .tempBasal }, by: \.id)
+        guard !byID.isEmpty else { return [] }
+        let rows = timeline.compactMap { $0.insulinUploadEvent(for: destination) }
+        let groups = Dictionary(grouping: rows, by: \.timestamp)
+        var next: Date?
+        var nextRequested = false
+        var seen = Set<String>()
+        var output = [BasalUpload]()
+        for start in groups.keys.sorted(by: >) {
+            var groupRequested = false
+            for event in groups[start] ?? [] {
+                guard let duration = event.duration, duration >= 0 else { continue }
+                let end = start.addingTimeInterval(event.deliveryInterval ?? Double(duration) * 60)
+                let clipped = min(next ?? end, end)
+                let direct = byID[event.id]?.contains(event) == true
+                groupRequested = groupRequested || direct
+                if (direct || (nextRequested && clipped < end)), seen.insert(event.id).inserted {
+                    output.append(BasalUpload(event: event, end: clipped, requested: direct))
+                }
+            }
+            next = start
+            nextRequested = groupRequested
+        }
+        return output.reversed()
+    }
+
+    /// Build and acknowledge precisely the same projection. An older asynchronous
+    /// receipt must not hide a correction that arrived during the upload.
+    func insulinUploadEvent(for destination: InsulinDestination) -> PumpHistoryEvent? {
+        guard let id, let timestamp, !isMutable else { return nil }
+        switch type {
+        case PumpEventStored.EventType.bolus.rawValue:
+            guard let bolus, let amount = bolus.amount else { return nil }
+            return PumpHistoryEvent(
+                id: id, type: .bolus, timestamp: timestamp, amount: amount as Decimal,
+                isSMB: destination == .tidepool ? bolus.isSMB : nil,
+                isExternal: bolus.isExternal,
+                programmedAmount: destination == .tidepool ? bolus.programmedAmount as Decimal? : nil,
+                insulinType: insulinType
+            )
+        case PumpEventStored.EventType.tempBasal.rawValue:
+            guard let tempBasal, !tempBasal.isScheduledBasal, let rate = tempBasal.rate else { return nil }
+            let interval: TimeInterval?
+            if let start = tempBasal.startDate, let end = tempBasal.endDate, end >= start {
+                interval = end.timeIntervalSince(start)
+            } else {
+                interval = nil
+            }
+            return PumpHistoryEvent(
+                id: id, type: .tempBasal, timestamp: timestamp, amount: rate as Decimal,
+                duration: Int(tempBasal.duration), deliveryInterval: interval, deliveredUnits: tempBasal.deliveredUnits as Decimal?,
+                insulinType: insulinType
+            )
+        default:
+            return nil
+        }
+    }
+
+    func acknowledgeUpload(_ sent: PumpHistoryEvent, to destination: InsulinDestination) {
+        guard insulinUploadEvent(for: destination) == sent else { return }
+        switch destination {
+        case .health: isUploadedToHealth = true
+        case .tidepool: isUploadedToTidepool = true
         }
     }
 }

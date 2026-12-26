@@ -183,7 +183,7 @@ final class BaseAPSManager: APSManager, Injectable {
     @Injected() private var broadcaster: Broadcaster!
     @Injected() private var trioAlertManager: TrioAlertManager!
     @Persisted(key: "lastLoopStartDate") private var lastLoopStartDate: Date = .distantPast
-    private var lastDosingMode: DosingMode?
+    private let basalTransition = BasalTestingTransition()
     @Persisted(key: "lastLoopDate") var lastLoopDate: Date = .distantPast {
         didSet {
             lastLoopDateSubject.send(lastLoopDate)
@@ -263,7 +263,7 @@ final class BaseAPSManager: APSManager, Injectable {
             storage: storage, tddStorage: tddStorage, glucoseStorage: glucoseStorage, carbsStorage: carbsStorage,
             coreDataStack: coreDataStack
         )
-        lastDosingMode = settingsManager.settings.dosingMode
+        _ = basalTransition.changed(to: settingsManager.settings.dosingMode, pump: nil)
         broadcaster.register(SettingsObserver.self, observer: self)
         subscribe()
         lastLoopDateSubject.send(lastLoopDate)
@@ -336,10 +336,11 @@ final class BaseAPSManager: APSManager, Injectable {
                 if manualBasal {
                     self?.isManualTempBasal = true
                 } else {
-                    if self?.isManualTempBasal == true {
-                        self?.isManualTempBasal = false
-                        self?.loop()
-                    }
+                    guard let self, self.isManualTempBasal else { return }
+                    self.isManualTempBasal = false
+                    Self.resumeAfterManualTempBasal(
+                        pump: self.pumpManager, heartbeat: { self.heartbeat(date: Date()) }, loop: { self.loop() }
+                    )
                 }
             }
             .store(in: &lifetime)
@@ -347,6 +348,13 @@ final class BaseAPSManager: APSManager, Injectable {
 
     func heartbeat(date: Date) {
         deviceDataManager.heartbeat(date: date)
+    }
+
+    static func resumeAfterManualTempBasal(pump: PumpManager?, heartbeat: () -> Void, loop: () -> Void) {
+        guard let pump else { return }
+        // A status notification is not a published Walnut read. Let the usual
+        // heartbeat path call ensureCurrentPumpData before requesting a loop.
+        if pump is WalnutPumpManager { heartbeat() } else { loop() }
     }
 
     // Loop entry point
@@ -416,18 +424,30 @@ final class BaseAPSManager: APSManager, Injectable {
                 interval: interval
             )
 
+            let calculatedMode = settings.dosingMode
             var determinationID: NSManagedObjectID?
             do {
-                let enacted = try await executeLoop(loopStatRecord: &loopStatRecord, determinationID: &determinationID)
+                let outcome = try await executeLoop(
+                    mode: calculatedMode, loopStatRecord: &loopStatRecord, determinationID: &determinationID
+                )
                 Self.requestNightscoutUploadAfterSuccessfulLoop()
-                await finalizeLoop(enacted: enacted, loopStatRecord: loopStatRecord, determinationID: determinationID)
+                await finalizeLoop(
+                    calculatedMode: calculatedMode, outcome: outcome, loopStatRecord: loopStatRecord, determinationID: determinationID
+                )
             } catch {
+                let partial = error as? BolusFailureAfterBasal
+                let cancellation = error as? CancellationFailureAfterBasal
+                let loopError = partial?.underlying ?? cancellation?.underlying ?? error
                 let endDate = Date()
                 loopStatRecord.end = endDate
                 loopStatRecord.duration = roundDouble((endDate - loopStatRecord.start).timeInterval / 60, 2)
-                loopStatRecord.loopStatus = error.localizedDescription
-                await finalizeLoop(error: error, loopStatRecord: loopStatRecord, determinationID: determinationID)
-                debug(.loop, "\(DebuggingIdentifiers.failed) Failed to complete Loop: \(error)")
+                loopStatRecord.loopStatus = loopError.localizedDescription
+                await finalizeLoop(
+                    calculatedMode: calculatedMode,
+                    outcome: cancellation == nil ? (partial?.outcome ?? .notEnacted) : .basalCancellationFailed,
+                    error: loopError, loopStatRecord: loopStatRecord, determinationID: determinationID
+                )
+                debug(.loop, "\(DebuggingIdentifiers.failed) Failed to complete Loop: \(loopError)")
             }
 
             // End the background task
@@ -438,26 +458,147 @@ final class BaseAPSManager: APSManager, Injectable {
         }
     }
 
-    func executeLoop(
+    // A settings notification may arrive before the pump publishes its new
+    // basal. Hand off that one cancellation to the command completion instead
+    // of checking the old status or queuing a second, unconditional cancel.
+    final class BasalTestingTransition {
+        private let lock = NSLock()
+        private var mode: DosingMode?
+        private var running: (pump: ObjectIdentifier, mode: DosingMode)?
+        private var generation = UUID()
+
+        var revision: UUID {
+            lock.lock()
+            defer { lock.unlock() }
+            return generation
+        }
+        private var cancelling: ObjectIdentifier?
+        private var request: (pump: ObjectIdentifier, id: UUID)?
+
+        func changed(to next: DosingMode, pump: ObjectIdentifier?) -> UUID? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard mode != next else { return nil }
+            mode = next
+            generation = UUID()
+            request = nil
+            guard next == .basalTesting, cancelling == nil, let pump else { return nil }
+            // Re-entering testing must not remove a protective temp calculated
+            // by testing itself, even if an intermediate mode was observed.
+            if let running, running.pump != pump || running.mode == .basalTesting { return nil }
+            let id = UUID()
+            request = (pump, id)
+            return running == nil ? id : nil
+        }
+
+        func begin(on pump: ObjectIdentifier, for expected: DosingMode) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard cancelling == nil, running == nil, mode == expected else { return false }
+            // A new decision in basal testing may itself be a protective low
+            // temp. An older settings callback must never remove it.
+            request = nil
+            running = (pump, expected)
+            return true
+        }
+
+        func finish(checkActiveTemp: Bool, liveMode: DosingMode? = nil) -> UUID? {
+            lock.lock()
+            defer { lock.unlock() }
+            // Settings notifications are delivered asynchronously. Account for
+            // re-entry before removing the origin of this protective temp.
+            if running?.mode == .basalTesting, liveMode == .basalTesting, mode != liveMode {
+                mode = liveMode
+                generation = UUID()
+                request = nil
+            }
+            running = nil
+            if !checkActiveTemp { request = nil }
+            return request?.id
+        }
+
+        func take(_ id: UUID, on pump: ObjectIdentifier) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard cancelling == nil, running == nil, mode == .basalTesting, request?.id == id,
+                  request?.pump == pump else { return false }
+            cancelling = pump
+            request = nil
+            return true
+        }
+
+        // A return to testing during the read still applies to this reserved
+        // program. No loop can begin another temp until the reservation ends.
+        // generation continues to invalidate the originating loop's SMB.
+        func stillRequestsCancellation(on pump: ObjectIdentifier) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return mode == .basalTesting && cancelling == pump
+        }
+
+        func finishCancellation() {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelling = nil
+        }
+
+        func cancelIfRequested(_ id: UUID, on pump: ObjectIdentifier, cancel: () async throws -> Void) async rethrows {
+            guard take(id, on: pump) else { return }
+            defer { finishCancellation() }
+            try await cancel()
+        }
+    }
+
+    private struct ModeChangedBeforeBasal: Error {}
+    struct CancellationFailureAfterBasal: Error {
+        let underlying: Error
+    }
+
+    enum AutomaticEnactment: Equatable {
+        case notEnacted
+        case enacted
+        case basalOnlyAfterModeChange
+        case basalCancellationFailed
+        case basalConfirmedBolusUncertain
+        case basalConfirmedBolusFailed
+        case skippedAfterModeChange
+    }
+
+    struct BolusFailureAfterBasal: Error {
+        let underlying: Error
+
+        var outcome: AutomaticEnactment {
+            if case .uncertainDelivery = BolusEnactmentResult.failure(message: "", error: underlying) {
+                return .basalConfirmedBolusUncertain
+            }
+            return .basalConfirmedBolusFailed
+        }
+    }
+
+    private func executeLoop(
+        mode: DosingMode,
         loopStatRecord: inout LoopStats,
         determinationID: inout NSManagedObjectID?
-    ) async throws -> Bool {
+    ) async throws -> AutomaticEnactment {
         determinationID = nil
         let selectedPump = pumpManager
-        let savedID = try await calculateAndSaveDetermination()
+        let modeRevision = basalTransition.revision
+        let savedID = try await calculateAndSaveDetermination(for: mode)
         determinationID = savedID
 
-        // Closed loop: also enact the determination.
-        var enacted = false
-        if settings.dosingMode.automation != .off {
-            enacted = try await enactDetermination(determinationID: savedID, selectedPump: selectedPump)
+        // A recommendation calculated in open loop stays a recommendation.
+        var outcome = AutomaticEnactment.notEnacted
+        if mode.automation != .off {
+            outcome = try await enactDetermination(
+                determinationID: savedID, selectedPump: selectedPump, mode: mode, modeRevision: modeRevision
+            )
         }
 
         let endDate = Date()
         loopStatRecord.end = endDate
         loopStatRecord.duration = roundDouble((endDate - loopStatRecord.start).timeInterval / 60, 2)
-        loopStatRecord.loopStatus = "Success"
-        return enacted
+        loopStatRecord.loopStatus = outcome == .skippedAfterModeChange ? "Dosing mode changed" : "Success"
+        return outcome
     }
 
     private func calculateLoopInterval(loopStartDate: Date) async -> Double? {
@@ -486,14 +627,31 @@ final class BaseAPSManager: APSManager, Injectable {
         }
     }
 
+    static func enactmentToReport(
+        calculatedMode: DosingMode, outcome: AutomaticEnactment, error: Error?
+    ) -> AutomaticEnactment? {
+        guard calculatedMode.automation != .off else { return nil }
+        if outcome == .basalConfirmedBolusUncertain || outcome == .basalConfirmedBolusFailed ||
+            outcome == .basalCancellationFailed { return outcome }
+        return error == nil ? outcome : .notEnacted
+    }
+
     /// Single exit point for loop — replaces the old `loopCompleted()`.
-    private func finalizeLoop(error: Error? = nil, enacted: Bool = false, loopStatRecord: LoopStats, determinationID: NSManagedObjectID?) async {
+    private func finalizeLoop(
+        calculatedMode: DosingMode,
+        outcome: AutomaticEnactment = .notEnacted,
+        error: Error? = nil,
+        loopStatRecord: LoopStats,
+        determinationID: NSManagedObjectID?
+    ) async {
         await loopGuard.finish()
         isLooping.send(false)
 
         if let error = error {
             warning(.loop, "Loop failed", error: error)
             processError(error)
+        } else if outcome == .skippedAfterModeChange {
+            info(.loop, "Dosing mode changed. No automatic command sent")
         } else {
             info(.loop, "Loop finished in \(String(format: "%.1f", Date().timeIntervalSince(loopStatRecord.start))) s")
             lastLoopDate = Date()
@@ -504,8 +662,9 @@ final class BaseAPSManager: APSManager, Injectable {
 
         loopStats(loopStatRecord: loopStatRecord)
 
-        if settings.dosingMode.automation != .off, let determinationID {
-            await reportEnacted(determinationID: determinationID, wasEnacted: error == nil && enacted)
+        if let determinationID,
+           let report = Self.enactmentToReport(calculatedMode: calculatedMode, outcome: outcome, error: error) {
+            await reportEnacted(determinationID: determinationID, outcome: report)
         }
     }
 
@@ -526,13 +685,14 @@ final class BaseAPSManager: APSManager, Injectable {
         return nil
     }
 
-    private func autosense() async throws -> Bool {
+    private func autosense(using preparedProfile: OpenAPS.PreparedProfile) async throws -> Bool {
         guard let autosense = await storage.retrieveAsync(OpenAPS.Settings.autosense, as: Autosens.self),
               let timestamp = autosense.timestamp, timestamp <= Date(),
               timestamp.addingTimeInterval(30.minutes.timeInterval) > Date()
         else {
             let result = try await openAPS.autosense(
-                shouldSmoothGlucose: settingsManager.settings.smoothGlucose
+                shouldSmoothGlucose: settingsManager.settings.smoothGlucose,
+                preparedProfile: preparedProfile
             )
             return result != nil
         }
@@ -558,10 +718,10 @@ final class BaseAPSManager: APSManager, Injectable {
     }
 
     func determineBasal() async throws {
-        _ = try await calculateAndSaveDetermination()
+        _ = try await calculateAndSaveDetermination(for: settings.dosingMode)
     }
 
-    private func calculateAndSaveDetermination() async throws -> NSManagedObjectID {
+    private func calculateAndSaveDetermination(for mode: DosingMode) async throws -> NSManagedObjectID {
         debug(.loop, "Start determine basal")
 
         try await calculateAndStoreTDD()
@@ -612,12 +772,13 @@ final class BaseAPSManager: APSManager, Injectable {
             let now = Date()
 
             // put profile creation up front since autosens needs it
-            try await openAPS.createProfiles(for: settingsManager.settings.dosingMode)
+            let preparedProfile = try await openAPS.createProfiles(for: mode)
             let currentTemp = try await fetchCurrentTempBasal(date: now)
-            _ = try await autosense()
+            _ = try await autosense(using: preparedProfile)
 
             let (determination, savedID) = try await openAPS.determineBasal(
-                for: settingsManager.settings.dosingMode,
+                for: mode,
+                preparedProfile: preparedProfile,
                 currentTemp: currentTemp,
                 supportedBasalRates: supportedBasalRates,
                 shouldSmoothGlucose: settingsManager.settings.smoothGlucose,
@@ -880,7 +1041,9 @@ final class BaseAPSManager: APSManager, Injectable {
         }
     }
 
-    private func enactDetermination(determinationID: NSManagedObjectID, selectedPump: PumpManager?) async throws -> Bool {
+    private func enactDetermination(
+        determinationID: NSManagedObjectID, selectedPump: PumpManager?, mode: DosingMode, modeRevision: UUID
+    ) async throws -> AutomaticEnactment {
         guard let activePump = selectedPump else {
             throw APSError.apsError(message: "Pump not set")
         }
@@ -888,7 +1051,7 @@ final class BaseAPSManager: APSManager, Injectable {
 
         if activePump.status.pumpStatus.suspended {
             info(.loop, "Determination not enacted: pump suspended")
-            return false
+            return .notEnacted
         }
 
         // Unable to do temp basal during manual temp basal 😁
@@ -896,19 +1059,58 @@ final class BaseAPSManager: APSManager, Injectable {
             throw APSError.manualBasalTemp(message: "Loop not possible during the manual basal temp")
         }
 
-        let (rateDecimal, durationInSeconds, smbToDeliver) = try await setValues(determinationID: determinationID)
+        let values = try await setValues(determinationID: determinationID)
+        return try await Self.enactAutomaticCommands(
+            for: mode,
+            currentMode: { self.settings.dosingMode },
+            sameModeRevision: { self.basalTransition.revision == modeRevision },
+            values: values,
+            basal: { try await self.performBasal(pump: activePump, mode: mode, rate: $0, duration: $1) },
+            bolus: { try await self.performBolus(pump: activePump, smbToDeliver: $0) }
+        )
+    }
 
-        if let rate = rateDecimal, let duration = durationInSeconds {
-            try await performBasal(pump: activePump, rate: rate, duration: duration)
+    @discardableResult static func enactAutomaticCommands(
+        for mode: DosingMode,
+        currentMode: () -> DosingMode,
+        sameModeRevision: () -> Bool = { true },
+        values: (rate: NSDecimalNumber?, duration: TimeInterval?, smb: NSDecimalNumber?),
+        basal: (NSDecimalNumber, TimeInterval) async throws -> Void,
+        bolus: (NSDecimalNumber) async throws -> Void
+    ) async throws -> AutomaticEnactment {
+        guard mode.automation != .off, currentMode() == mode, sameModeRevision() else {
+            return .skippedAfterModeChange
+        }
+        var basalConfirmed = false
+        if let rate = values.rate, let duration = values.duration {
+            do {
+                try await basal(rate, duration)
+            } catch is ModeChangedBeforeBasal {
+                return .skippedAfterModeChange
+            }
+            basalConfirmed = true
             info(.loop, "Temp basal enacted: \(rate) U/h for \(Int(duration / 60)) min")
         }
 
-        // only perform a bolus if smbToDeliver is > 0
-        if let smb = smbToDeliver, smb.compare(NSDecimalNumber(value: 0)) == .orderedDescending {
-            try await performBolus(pump: activePump, smbToDeliver: smb)
+        // The user can change modes while the pump is confirming the temp basal.
+        guard currentMode() == mode, sameModeRevision() else {
+            return basalConfirmed ? .basalOnlyAfterModeChange : .skippedAfterModeChange
+        }
+        if let smb = values.smb, smb.compare(NSDecimalNumber(value: 0)) == .orderedDescending {
+            guard mode.automation == .full else {
+                throw APSError.invalidPumpState(message: String(localized: "The current dosing mode does not allow this automatic bolus"))
+            }
+            do {
+                try await bolus(smb)
+            } catch {
+                if basalConfirmed {
+                    throw BolusFailureAfterBasal(underlying: error)
+                }
+                throw error
+            }
             info(.loop, "SMB enacted: \(smb) U")
         }
-        return true
+        return .enacted
     }
 
     private func setValues(determinationID: NSManagedObjectID) async throws
@@ -927,6 +1129,7 @@ final class BaseAPSManager: APSManager, Injectable {
 
     func performBasal(
         pump: PumpManager,
+        mode: DosingMode,
         rate: NSDecimalNumber,
         duration: TimeInterval
     ) async throws {
@@ -936,18 +1139,49 @@ final class BaseAPSManager: APSManager, Injectable {
         if pump.roundToSupportedBasalRate(unitsPerHour: unitsPerHour) != unitsPerHour {
             debug(.pump, "Temp basal \(unitsPerHour) U/h is not on the pump's rate table")
         }
-        try validateSelectedPump(pump)
-        try await pump.enactTempBasal(
-            unitsPerHour: unitsPerHour,
-            for: duration
-        )
+        guard settings.dosingMode == mode, basalTransition.begin(on: ObjectIdentifier(pump), for: mode) else {
+            throw ModeChangedBeforeBasal()
+        }
+        let prior = pump.status.basalDeliveryState
+        do {
+            try validateAutomaticPump(pump)
+            try await pump.enactTempBasal(unitsPerHour: unitsPerHour, for: duration)
+        } catch {
+            // A rejected replacement can leave the prior automatic temp active.
+            // Never retry a cancellation or act on an uncertain delivery.
+            let checkPrior = Self.canCheckPreviousTemp(after: error, duration: duration, prior: prior)
+            if let request = basalTransition.finish(checkActiveTemp: checkPrior, liveMode: settings.dosingMode),
+               case let .tempBasal(previous) = prior {
+                do {
+                    try await cancelAutomaticTempBasal(on: pump, request: request, matching: previous)
+                } catch {
+                    warning(.pump, "Could not clear previous temp basal for basal testing", error: error)
+                }
+            }
+            throw error
+        }
+        if let request = basalTransition.finish(checkActiveTemp: duration > 0, liveMode: settings.dosingMode) {
+            do {
+                try await cancelAutomaticTempBasal(on: pump, request: request)
+            } catch {
+                throw CancellationFailureAfterBasal(underlying: error)
+            }
+        }
+    }
+
+    static func canCheckPreviousTemp(
+        after error: Error, duration: TimeInterval, prior: PumpManagerStatus.BasalDeliveryState?
+    ) -> Bool {
+        guard duration > 0, case let .tempBasal(previous) = prior, previous.automatic == true else { return false }
+        if case .uncertainDelivery = BolusEnactmentResult.failure(message: "", error: error) { return false }
+        return true
     }
 
     private func performBolus(
         pump: PumpManager,
         smbToDeliver: NSDecimalNumber
     ) async throws {
-        try validateSelectedPump(pump)
+        try validateAutomaticPump(pump)
         try await pump.enactBolus(
             units: smbToDeliver.decimalValue.nearestDouble,
             activation: .automatic
@@ -961,11 +1195,68 @@ final class BaseAPSManager: APSManager, Injectable {
         }
     }
 
-    private func reportEnacted(determinationID: NSManagedObjectID, wasEnacted: Bool) async {
+    private func validateAutomaticPump(_ pump: PumpManager) throws {
+        try validateSelectedPump(pump)
+        try Self.validateAutomaticDelivery(status: pump.status, manualTempBasal: isManualTempBasal)
+    }
+
+    static func validateAutomaticDelivery(status: PumpManagerStatus, manualTempBasal: Bool) throws {
+        guard !status.deliveryIsUncertain else {
+            throw APSError.invalidPumpState(message: String(localized: "Pump delivery is uncertain"))
+        }
+        guard !manualTempBasal, status.basalDeliveryState?.isManualTempBasal != true else {
+            throw APSError.manualBasalTemp(message: "Loop not possible during the manual basal temp")
+        }
+    }
+
+    static func applyEnactment(_ outcome: AutomaticEnactment, to determination: OrefDetermination, at date: Date) {
+        // Core Data has a single enacted flag. Only the confirmed command may
+        // be present when marking the determination enacted for UI and export.
+        if outcome == .basalCancellationFailed {
+            determination.smbToDeliver = nil
+            determination.reason = OpenAPS.reasonWithoutAutomaticBolus(
+                determination.reason ?? "", note: "Temp basal confirmed. Cancellation for basal testing not confirmed."
+            )
+        } else if outcome == .basalOnlyAfterModeChange {
+            let hadBolus = (determination.smbToDeliver?.decimalValue ?? 0) > 0
+            determination.smbToDeliver = nil
+            let note = hadBolus ? "Temp basal confirmed. Automatic bolus skipped after dosing mode changed." :
+                "Temp basal confirmed during dosing mode change."
+            determination.reason = OpenAPS.reasonWithoutAutomaticBolus(determination.reason ?? "", note: note)
+        } else if outcome == .basalConfirmedBolusFailed {
+            // The pump confirmed the basal, but the bolus was definitively
+            // rejected. Keep the loop error without reporting an undelivered SMB.
+            determination.smbToDeliver = nil
+            determination.reason = OpenAPS.reasonWithoutAutomaticBolus(
+                determination.reason ?? "", note: "Temp basal confirmed. Automatic bolus failed."
+            )
+        } else if outcome == .skippedAfterModeChange {
+            determination.reason = OpenAPS.reasonWithoutAutomaticBolus(
+                determination.reason ?? "", note: "Dosing mode changed. No automatic command sent."
+            )
+        } else if outcome == .basalConfirmedBolusUncertain {
+            determination.reason = OpenAPS.reasonWithoutAutomaticBolus(
+                determination.reason ?? "", note: "Temp basal confirmed. Automatic bolus delivery uncertain."
+            )
+        }
+        determination.timestamp = date
+        determination.enacted = outcome == .enacted || outcome == .basalOnlyAfterModeChange ||
+            outcome == .basalCancellationFailed || outcome == .basalConfirmedBolusFailed
+        determination.isUploadedToNS = false
+    }
+
+    // Both writers read the row and save under this lock. When an unchanged
+    // false upload flag is not dirty, a property-level merge can otherwise
+    // retain a receipt committed for the old suggestion during finalization.
+    static let determinationCommitLock = NSLock()
+
+    private func reportEnacted(determinationID: NSManagedObjectID, outcome: AutomaticEnactment) async {
         do {
             let context = coreDataStack.newTaskContext()
             context.name = "reportEnacted"
             try await context.perform {
+                Self.determinationCommitLock.lock()
+                defer { Self.determinationCommitLock.unlock() }
                 guard let determinationUpdated = try context
                     .existingObject(with: determinationID) as? OrefDetermination
                 else {
@@ -973,13 +1264,11 @@ final class BaseAPSManager: APSManager, Injectable {
                     return
                 }
 
-                determinationUpdated.timestamp = Date()
-                determinationUpdated.enacted = wasEnacted
-                determinationUpdated.isUploadedToNS = false
+                Self.applyEnactment(outcome, to: determinationUpdated, at: Date())
 
                 guard context.hasChanges else { return }
                 try context.save()
-                debug(.loop, "Determination marked as \(wasEnacted ? "enacted" : "not enacted")")
+                debug(.loop, "Determination enactment: \(outcome)")
             }
         } catch {
             warning(.storage, "Saving the enacted status failed", error: error)
@@ -1209,30 +1498,69 @@ private extension PumpManager {
 
 extension BaseAPSManager: SettingsObserver {
     func settingsDidChange(_ settings: TrioSettings) {
-        let previous = lastDosingMode
-        lastDosingMode = settings.dosingMode
-
-        // Only basal testing clears a running temp. Elsewhere it may be protecting against a low,
-        // and dropping back to scheduled basal would remove that protection.
-        guard settings.dosingMode == .basalTesting, previous != .basalTesting else { return }
-
-        Task { await cancelAutomaticTempBasal() }
+        let pump = pumpManager
+        guard let request = basalTransition.changed(to: settings.dosingMode, pump: pump.map({ ObjectIdentifier($0) })),
+              let pump else { return }
+        Task {
+            do {
+                try await cancelAutomaticTempBasal(on: pump, request: request)
+            } catch {
+                processError(error)
+            }
+        }
     }
 
-    /// Clears a Trio-set temp so a basal test starts from the scheduled rate.
-    private func cancelAutomaticTempBasal() async {
-        guard let pump = pumpManager else { return }
+    static func canCancelForBasalTesting(status: PumpManagerStatus, manualTempBasal: Bool, matching previous: DoseEntry? = nil) throws -> Bool {
+        // Preserve the host's legacy nil semantics for drivers without the
+        // automatic flag. Recovery after a rejected replacement requires an
+        // explicitly automatic, identical prior dose in canCheckPreviousTemp.
+        guard case let .tempBasal(dose) = status.basalDeliveryState, dose.automatic ?? true else { return false }
+        if let previous, dose != previous { return false }
+        try validateAutomaticDelivery(status: status, manualTempBasal: manualTempBasal)
+        return true
+    }
 
-        // A temp the user set on the pump is theirs to cancel.
-        guard !isManualTempBasal else { return }
-        guard case let .tempBasal(dose) = pump.status.basalDeliveryState, dose.automatic ?? true else { return }
-
-        do {
-            try await pump.enactTempBasal(unitsPerHour: 0, for: 0)
-            info(.pump, "Temp basal cancelled for basal testing")
-        } catch {
-            warning(.pump, "Cancelling temp basal for basal testing failed", error: error)
-            processError(APSError.pumpError(error))
+    /// Only basal testing requests this transition. In other modes the temp may
+    /// be protecting against a low.
+    private func cancelAutomaticTempBasal(on pump: PumpManager, request: UUID, matching previous: DoseEntry? = nil) async throws {
+        let identity = ObjectIdentifier(pump)
+        try await basalTransition.cancelIfRequested(request, on: identity) {
+            guard settings.dosingMode == .basalTesting, pumpManager === pump, !isManualTempBasal else { return }
+            let initial = pump.status
+            guard try Self.canCancelForBasalTesting(status: initial, manualTempBasal: isManualTempBasal, matching: previous),
+                  case let .tempBasal(target) = initial.basalDeliveryState else { return }
+            let program = (pump as? WalnutPumpManager)?.automaticTempBasalTarget(matching: target)
+            if let walnut = pump as? WalnutPumpManager {
+                guard let program else {
+                    throw APSError.invalidPumpState(message: String(localized: "Pump history could not be verified"))
+                }
+                // A replacement can finalize the preceding temp in 0x0B, invalidating
+                // the old loop decision. This mode transition is a separate decision.
+                // Keep the reservation while refreshing. Never retry a sent command.
+                let published: Date? = await withCheckedContinuation { continuation in
+                    pump.ensureCurrentPumpData { continuation.resume(returning: $0) }
+                }
+                guard basalTransition.stillRequestsCancellation(on: identity), settings.dosingMode == .basalTesting,
+                      pumpManager === pump, !isManualTempBasal else { return }
+                guard published != nil else {
+                    throw APSError.invalidPumpState(message: String(localized: "Pump history could not be verified"))
+                }
+                guard try Self.canCancelForBasalTesting(status: pump.status, manualTempBasal: isManualTempBasal),
+                      walnut.automaticTempBasalTarget() == program else { return }
+            }
+            try validateSelectedPump(pump)
+            guard settings.dosingMode == .basalTesting, basalTransition.stillRequestsCancellation(on: identity), !isManualTempBasal else { return }
+            do {
+                if let walnut = pump as? WalnutPumpManager, let program {
+                    try await walnut.cancelAutomaticTempBasal(matching: program)
+                } else {
+                    try await pump.enactTempBasal(unitsPerHour: 0, for: 0)
+                }
+                info(.pump, "Temp basal cancelled for basal testing")
+            } catch {
+                warning(.pump, "Cancelling temp basal for basal testing failed", error: error)
+                throw APSError.pumpError(error)
+            }
         }
     }
 }

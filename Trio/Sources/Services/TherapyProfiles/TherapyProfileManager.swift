@@ -353,16 +353,32 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
     }
 
     private func liveProfile(named name: String) -> TrioTherapyProfile {
-        let basal = fileStorage.retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self)
+        Self.liveProfile(named: name, fileStorage: fileStorage)
+    }
+
+    static func liveProfile(named name: String, fileStorage: FileStorage) -> TrioTherapyProfile {
+        // A synchronous reader can overlap a profile switch. Capture all four
+        // files on the storage queue before applying defaults or converting units.
+        var storedBasal: [BasalProfileEntry]?
+        var storedRatios: CarbRatios?
+        var storedSensitivities: InsulinSensitivities?
+        var storedTargets: BGTargets?
+        fileStorage.transaction { storage in
+            storedBasal = storage.retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self)
+            storedRatios = storage.retrieve(OpenAPS.Settings.carbRatios, as: CarbRatios.self)
+            storedSensitivities = storage.retrieve(OpenAPS.Settings.insulinSensitivities, as: InsulinSensitivities.self)
+            storedTargets = storage.retrieve(OpenAPS.Settings.bgTargets, as: BGTargets.self)
+        }
+        let basal = storedBasal
             ?? [BasalProfileEntry](from: OpenAPS.defaults(for: OpenAPS.Settings.basalProfile))
             ?? []
-        let carbRatios = fileStorage.retrieve(OpenAPS.Settings.carbRatios, as: CarbRatios.self)
+        let carbRatios = storedRatios
             ?? CarbRatios(from: OpenAPS.defaults(for: OpenAPS.Settings.carbRatios))
             ?? CarbRatios(units: .grams, schedule: [])
-        let sensitivities = fileStorage.retrieve(OpenAPS.Settings.insulinSensitivities, as: InsulinSensitivities.self)
+        let sensitivities = storedSensitivities
             ?? InsulinSensitivities(from: OpenAPS.defaults(for: OpenAPS.Settings.insulinSensitivities))
             ?? InsulinSensitivities(units: .mgdL, userPreferredUnits: .mgdL, sensitivities: [])
-        let targets = fileStorage.retrieve(OpenAPS.Settings.bgTargets, as: BGTargets.self)
+        let targets = storedTargets
             ?? BGTargets(from: OpenAPS.defaults(for: OpenAPS.Settings.bgTargets))
             ?? BGTargets(units: .mgdL, userPreferredUnits: .mgdL, targets: [])
         return TrioTherapyProfile(
@@ -375,12 +391,18 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
     }
 
     /// Writes the live settings files and checks that they read back as written.
-    private func writeLive(_ profile: TrioTherapyProfile) throws {
-        fileStorage.save(profile.basalProfileEntries, as: OpenAPS.Settings.basalProfile)
-        fileStorage.save(profile.carbRatios, as: OpenAPS.Settings.carbRatios)
-        fileStorage.save(profile.insulinSensitivities, as: OpenAPS.Settings.insulinSensitivities)
-        fileStorage.save(profile.bgTargets, as: OpenAPS.Settings.bgTargets)
-        guard liveProfile(named: profile.name).hasSameValues(as: profile) else {
+    static func writeLive(_ profile: TrioTherapyProfile, fileStorage: FileStorage) throws {
+        let basal = profile.basalProfileEntries
+        let ratios = profile.carbRatios
+        let sensitivities = profile.insulinSensitivities
+        let targets = profile.bgTargets
+        fileStorage.transaction { storage in
+            storage.save(basal, as: OpenAPS.Settings.basalProfile)
+            storage.save(ratios, as: OpenAPS.Settings.carbRatios)
+            storage.save(sensitivities, as: OpenAPS.Settings.insulinSensitivities)
+            storage.save(targets, as: OpenAPS.Settings.bgTargets)
+        }
+        guard liveProfile(named: profile.name, fileStorage: fileStorage).hasSameValues(as: profile) else {
             warning(.settings, "Live therapy settings did not read back as written")
             throw TherapyProfileError.storageFailed
         }
@@ -395,10 +417,10 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
         switchTrigger: TherapyProfileSwitch.Trigger? = nil
     ) async throws {
         do {
-            try writeLive(live)
+            try Self.writeLive(live, fileStorage: fileStorage)
             try await store(state.stored, switchDate: switchDate, switchTrigger: switchTrigger)
         } catch let commitError {
-            try? writeLive(previousLive)
+            try? Self.writeLive(previousLive, fileStorage: fileStorage)
             if live.basal != previousLive.basal {
                 do {
                     try await syncBasalSchedule(previousLive.basalProfileEntries)

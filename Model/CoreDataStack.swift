@@ -4,6 +4,22 @@ import Foundation
 import OSLog
 import UIKit
 
+/// A remote notification can arrive during an explicit drain. Serialize the
+/// entire read/merge, including suspension on the main context and token recovery.
+private actor PersistentHistoryDrains {
+    private var tail: Task<Void, Never>?
+
+    func run(_ operation: @escaping @Sendable () async -> Void) async {
+        let previous = tail
+        let next = Task {
+            await previous?.value
+            await operation()
+        }
+        tail = next
+        await next.value
+    }
+}
+
 class CoreDataStack: ObservableObject {
     static let shared = CoreDataStack()
     static let identifier = "CoreDataStack"
@@ -19,6 +35,7 @@ class CoreDataStack: ObservableObject {
     private let remoteChangeSubject = PassthroughSubject<Void, Never>()
     private var remoteChangeCancellable: AnyCancellable?
     private let historyQueue = DispatchQueue(label: "CoreDataStack.history", qos: .utility)
+    private let historyDrains = PersistentHistoryDrains()
 
     let persistentContainer: NSPersistentContainer
 
@@ -149,6 +166,10 @@ class CoreDataStack: ObservableObject {
     }
 
     func fetchPersistentHistory() async {
+        await historyDrains.run { [self] in await drainPersistentHistory() }
+    }
+
+    private func drainPersistentHistory() async {
         do {
             try await fetchPersistentHistoryTransactionsAndChanges()
         } catch let error as NSError where error.code == NSPersistentHistoryTokenExpiredError {
@@ -169,10 +190,33 @@ class CoreDataStack: ObservableObject {
             let viewContext = persistentContainer.viewContext
             let currentToken = persistentContainer.persistentStoreCoordinator
                 .currentPersistentHistoryToken(fromStores: nil)
-            lastToken = currentToken
             await viewContext.perform {
                 viewContext.refreshAllObjects()
             }
+            lastToken = currentToken
+        }
+    }
+
+    // Materialize the history while its task context is alive and on its own
+    // queue. The view context needs only ID notifications, ID sets and a cursor.
+    private struct HistoryBatch {
+        let notifications: [Foundation.Notification]
+        let changedIDs: Set<NSManagedObjectID>
+        let contentChangedIDs: Set<NSManagedObjectID>
+        let token: NSPersistentHistoryToken
+
+        init?(_ history: [NSPersistentHistoryTransaction]) {
+            guard let last = history.last else { return nil }
+            notifications = history.map { $0.objectIDNotification() }
+            let changes = history.flatMap { $0.changes ?? [] }
+            changedIDs = Set(changes.map(\.changedObjectID))
+            contentChangedIDs = Set(
+                changes.filter { change in
+                    guard change.changeType == .update, let updated = change.updatedProperties else { return true }
+                    return !updated.allSatisfy { CoreDataStack.uploadFlags.contains($0.name) }
+                }.map(\.changedObjectID)
+            )
+            token = last.token
         }
     }
 
@@ -181,36 +225,26 @@ class CoreDataStack: ObservableObject {
         taskContext.name = "persistentHistoryContext"
 //        debug(.coreData,"Start fetching persistent history changes from the store ... \(DebuggingIdentifiers.inProgress)")
 
-        try await taskContext.perform {
+        let batch = try await taskContext.perform {
             // Execute the persistent history change since the last transaction
             /// - Tag: fetchHistory
             let changeRequest = NSPersistentHistoryChangeRequest.fetchHistory(after: self.lastToken)
             let historyResult = try taskContext.execute(changeRequest) as? NSPersistentHistoryResult
-            if let history = historyResult?.result as? [NSPersistentHistoryTransaction], !history.isEmpty {
-                self.mergePersistentHistoryChanges(from: history)
-                return
-            }
+            return HistoryBatch(historyResult?.result as? [NSPersistentHistoryTransaction] ?? [])
         }
+        if let batch { await mergePersistentHistoryChanges(from: batch) }
     }
 
-    private func mergePersistentHistoryChanges(from history: [NSPersistentHistoryTransaction]) {
-//        debug(.coreData,"Received \(history.count) persistent history transactions")
+    private func mergePersistentHistoryChanges(from batch: HistoryBatch) async {
         // Update view context with objectIDs from history change request
         /// - Tag: mergeChanges
         let viewContext = persistentContainer.viewContext
-        let changes = history.flatMap { $0.changes ?? [] }
-        let changedObjectIDs = Set(changes.map(\.changedObjectID))
-        let contentChangedObjectIDs = Set(
-            changes.filter { change in
-                guard change.changeType == .update, let updated = change.updatedProperties else { return true }
-                return !updated.allSatisfy { Self.uploadFlags.contains($0.name) }
-            }.map(\.changedObjectID)
-        )
+        let changedObjectIDs = batch.changedIDs
+        let contentChangedObjectIDs = batch.contentChangedIDs
 
-        viewContext.perform {
-            for transaction in history {
-                viewContext.mergeChanges(fromContextDidSave: transaction.objectIDNotification())
-                self.lastToken = transaction.token
+        await viewContext.perform {
+            for notification in batch.notifications {
+                viewContext.mergeChanges(fromContextDidSave: notification)
             }
 
             // Updating only BolusStored/TempBasalStored fields does not dirty the parent
@@ -250,6 +284,8 @@ class CoreDataStack: ObservableObject {
                     }
                 }
             }
+
+            self.lastToken = batch.token
 
             // Notify app-side observers (services) about which objects changed. This history-sourced
             // change feed replaces the hand-rolled changedObjectsOnManagedObjectContextDidSavePublisher.

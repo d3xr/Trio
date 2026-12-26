@@ -114,40 +114,94 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
 
     private var lifetime = Lifetime()
     private let timer = DispatchTimer(timeInterval: 1.minutes.timeInterval)
-    var cgmGlucoseSourceType: CGMType = .none
-    var cgmGlucosePluginId: String = ""
-    var cgmManager: CGMManagerUI? {
-        didSet {
-            rawCGMManager = cgmManager?.rawValue
-            UserDefaults.standard.clearLegacyCGMManagerRawValue()
-        }
+
+    struct SourceSnapshot {
+        var generation: UInt64 = 0
+        var type: CGMType = .none
+        var pluginId = ""
+        var manager: CGMManagerUI?
+        var source: GlucoseSource?
     }
 
-    @PersistedProperty(key: "CGMManagerState") var rawCGMManager: CGMManager.RawValue?
+    private let sourceLock = NSLock()
+    private var sourceState = SourceSnapshot()
+    var sourceSnapshot: SourceSnapshot { sourceLock.withLock { sourceState } }
+    var cgmGlucoseSourceType: CGMType {
+        get { sourceSnapshot.type }
+        set { sourceLock.withLock { sourceState.type = newValue } }
+    }
+
+    var cgmGlucosePluginId: String { sourceSnapshot.pluginId }
+    var cgmManager: CGMManagerUI? { sourceSnapshot.manager }
+    var glucoseSource: GlucoseSource? { sourceSnapshot.source }
+
+    // Both source transitions and plist writes take this lock first. Readers
+    // of the current CGM can still take sourceLock while the plist is written.
+    private let managerCommitLock = NSLock()
+    @PersistedProperty(key: "CGMManagerState") private var storedCGMManager: CGMManager.RawValue?
+    var rawCGMManager: CGMManager.RawValue? { managerCommitLock.withLock { storedCGMManager } }
 
     private lazy var simulatorSource = GlucoseSimulatorSource()
 
     /// Enforce mutual exclusion on calls to glucoseStoreAndHeartDecision without blocking threads.
     private let glucosePipelineGate = GlucosePipelineGate()
-    private let sourceGenerationLock = NSLock()
-    private var sourceGeneration: UInt64 = 0
     private static let heartbeatGlucoseFetchTimeout: TimeInterval = 12
 
     var activeSourceGeneration: UInt64 { currentSourceGeneration() }
     var currentSourceGenerationForTesting: UInt64 { currentSourceGeneration() }
 
     private func currentSourceGeneration() -> UInt64 {
-        sourceGenerationLock.lock()
-        defer { sourceGenerationLock.unlock() }
-        return sourceGeneration
+        sourceLock.withLock { sourceState.generation }
+    }
+
+    private func updateSourceState(_ generation: UInt64, _ change: (inout SourceSnapshot) -> Void) -> Bool {
+        managerCommitLock.withLock {
+            sourceLock.withLock {
+                guard sourceState.generation == generation else { return false }
+                change(&sourceState)
+                return true
+            }
+        }
+    }
+
+    // Invalidate the old source and its generation together, before resetting
+    // calibrations or calling delegates. No fetch is possible until publication.
+    private func detachSource(_ previous: SourceSnapshot) -> Bool {
+        let detached = updateSourceState(previous.generation) {
+            $0.generation &+= 1
+            $0.source = nil
+            $0.manager = nil
+        }
+        guard detached else { return false }
+        previous.manager?.cgmManagerDelegate = nil
+        publishSourceStatus(nil, generation: previous.generation &+ 1)
+        return true
+    }
+
+    struct ManagerWrite {
+        let generation: UInt64
+        let manager: CGMManagerUI?
+        let rawValue: CGMManager.RawValue?
+
+        init(_ manager: CGMManagerUI?, generation: UInt64) {
+            self.generation = generation
+            self.manager = manager
+            // Reading plugin state may call into other queues. Do it before either lock.
+            rawValue = manager?.rawValue
+        }
     }
 
     @discardableResult
-    private func bumpSourceGeneration() -> UInt64 {
-        sourceGenerationLock.lock()
-        defer { sourceGenerationLock.unlock() }
-        sourceGeneration &+= 1
-        return sourceGeneration
+    func persistManager(_ write: ManagerWrite) -> Bool {
+        let committed = managerCommitLock.withLock {
+            let current = sourceSnapshot
+            guard current.generation == write.generation,
+                  (current.manager as AnyObject?) === (write.manager as AnyObject?) else { return false }
+            storedCGMManager = write.rawValue
+            return true
+        }
+        if committed { UserDefaults.standard.clearLegacyCGMManagerRawValue() }
+        return committed
     }
 
     var shouldSyncToRemoteService: Bool {
@@ -162,8 +216,8 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     init(resolver: Resolver) {
         injectServices(resolver)
         // init at the start of the app
-        cgmGlucoseSourceType = settingsManager.settings.cgm
-        cgmGlucosePluginId = settingsManager.settings.cgmPluginIdentifier
+        sourceState.type = settingsManager.settings.cgm
+        sourceState.pluginId = settingsManager.settings.cgmPluginIdentifier
         // load cgmManager
         updateGlucoseSource(
             cgmGlucoseSourceType: settingsManager.settings.cgm,
@@ -179,11 +233,12 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
             .receive(on: processQueue)
             .flatMap { [self] _ -> AnyPublisher<(UInt64, [BloodGlucose]), Never> in
                 debug(.nightscout, "FetchGlucoseManager timer heartbeat")
-                let generation = self.currentSourceGeneration()
-                if let glucoseSource = self.glucoseSource {
+                let snapshot = self.sourceSnapshot
+                let generation = snapshot.generation
+                if let glucoseSource = snapshot.source {
                     return glucoseSource.fetch(self.timer).map { (generation, $0) }.eraseToAnyPublisher()
                 } else {
-                    return Empty(completeImmediately: false).eraseToAnyPublisher()
+                    return Empty(completeImmediately: true).eraseToAnyPublisher()
                 }
             }
             .sink { [weak self] generation, glucose in
@@ -196,7 +251,8 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
                         do {
                             try await self.glucoseStoreAndHeartDecision(
                                 syncDate: syncDate,
-                                glucose: glucose
+                                glucose: glucose,
+                                generation: generation
                             )
                         } catch {
                             warning(.cgm, "Storing glucose failed", error: error)
@@ -224,26 +280,30 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     func newGlucoseFromCgmManager(newGlucose: [BloodGlucose], expectedGeneration: UInt64?) {
         let generation = expectedGeneration ?? currentSourceGeneration()
         guard currentSourceGeneration() == generation else { return }
-        Task {
-            await glucosePipelineGate.withLock {
-                guard currentSourceGeneration() == generation else { return }
-                let syncDate = glucoseStorage.syncDate()
-                do {
-                    try await glucoseStoreAndHeartDecision(
-                        syncDate: syncDate,
-                        glucose: newGlucose
-                    )
-                } catch {
-                    debug(.pump, "Failed to store glucose from CGM manager: \(error)")
-                }
+        Task { await storeCGMGlucose(newGlucose, generation: generation) }
+    }
+
+    func storeCGMGlucose(_ newGlucose: [BloodGlucose], generation: UInt64) async {
+        await glucosePipelineGate.withLock {
+            guard currentSourceGeneration() == generation else { return }
+            let syncDate = glucoseStorage.syncDate()
+            do {
+                try await glucoseStoreAndHeartDecision(
+                    syncDate: syncDate,
+                    glucose: newGlucose,
+                    generation: generation
+                )
+            } catch {
+                debug(.pump, "Failed to store glucose from CGM manager: \(error)")
             }
         }
     }
 
     func fetchGlucoseForPumpHeartbeat() async {
-        let cgmProvidesHeartbeat = cgmGlucoseSourceType == .plugin && (cgmManager?.providesBLEHeartbeat ?? false)
-        guard !cgmProvidesHeartbeat, let source = glucoseSource else { return }
-        let generation = currentSourceGeneration()
+        let snapshot = sourceSnapshot
+        let cgmProvidesHeartbeat = snapshot.type == .plugin && (snapshot.manager?.providesBLEHeartbeat ?? false)
+        guard !cgmProvidesHeartbeat, let source = snapshot.source else { return }
+        let generation = snapshot.generation
 
         let readings = await Self.fetchWithTimeout(
             from: source,
@@ -258,6 +318,7 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
                 try await glucoseStoreAndHeartDecision(
                     syncDate: syncDate,
                     glucose: readings,
+                    generation: generation,
                     triggerHeartbeat: false
                 )
             } catch {
@@ -318,29 +379,44 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     let cgmProgressHighlight = CurrentValueSubject<DeviceLifecycleProgress?, Never>(nil)
     private var cgmStatusSubscriptions = Set<AnyCancellable>()
 
-    var glucoseSource: GlucoseSource? {
-        didSet {
-            // Drop prior subscriptions so source swaps don't dupe emissions.
-            cgmStatusSubscriptions.removeAll()
-            let appGroupSource = glucoseSource as? AppGroupSource
-            // Clear bridge metadata immediately when switching away from the app group.
-            xDrip4iOSCGMState.value = appGroupSource?.xDrip4iOSCGMState.value
-            appGroupSource?.xDrip4iOSCGMState
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] state in self?.xDrip4iOSCGMState.value = state }
-                .store(in: &cgmStatusSubscriptions)
-            cgmDisplayState.value = glucoseSource?.cgmDisplayState.value
-            cgmProgressHighlight.value = glucoseSource?.cgmProgressHighlight.value
-            guard let glucoseSource else { return }
-            glucoseSource.cgmDisplayState
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] state in self?.cgmDisplayState.value = state }
-                .store(in: &cgmStatusSubscriptions)
-            glucoseSource.cgmProgressHighlight
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] progress in self?.cgmProgressHighlight.value = progress }
-                .store(in: &cgmStatusSubscriptions)
+    private func publishSourceStatus(_ glucoseSource: GlucoseSource?, generation: UInt64) {
+        guard currentSourceGeneration() == generation else { return }
+        // Build and cancel subscriptions outside the source lock. Emissions
+        // already enqueued on main must still belong to this generation.
+        var subscriptions = Set<AnyCancellable>()
+        defer {
+            sourceLock.withLock {
+                if sourceState.generation == generation { swap(&subscriptions, &cgmStatusSubscriptions) }
+            }
+            subscriptions.removeAll()
         }
+        let appGroupSource = glucoseSource as? AppGroupSource
+        // Clear bridge metadata immediately when switching away from the app group.
+        xDrip4iOSCGMState.value = appGroupSource?.xDrip4iOSCGMState.value
+        appGroupSource?.xDrip4iOSCGMState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                guard let self, self.currentSourceGeneration() == generation else { return }
+                self.xDrip4iOSCGMState.value = state
+            }
+            .store(in: &subscriptions)
+        cgmDisplayState.value = glucoseSource?.cgmDisplayState.value
+        cgmProgressHighlight.value = glucoseSource?.cgmProgressHighlight.value
+        guard let glucoseSource else { return }
+        glucoseSource.cgmDisplayState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                guard let self, self.currentSourceGeneration() == generation else { return }
+                self.cgmDisplayState.value = state
+            }
+            .store(in: &subscriptions)
+        glucoseSource.cgmProgressHighlight
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] progress in
+                guard let self, self.currentSourceGeneration() == generation else { return }
+                self.cgmProgressHighlight.value = progress
+            }
+            .store(in: &subscriptions)
     }
 
     func removeCalibrations() {
@@ -373,13 +449,10 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     }
 
     @MainActor func deleteGlucoseSource(expectedGeneration: UInt64?) async {
-        if let expectedGeneration, currentSourceGeneration() != expectedGeneration {
-            return
-        }
-        bumpSourceGeneration()
-        cgmManager?.cgmManagerDelegate = nil
-        cgmManager = nil
-        glucoseSource = nil
+        let previous = sourceSnapshot
+        if let expectedGeneration, previous.generation != expectedGeneration { return }
+        guard detachSource(previous) else { return }
+        persistManager(ManagerWrite(nil, generation: previous.generation &+ 1))
         settingsManager.settings.cgm = cgmDefaultModel.type
         settingsManager.settings.cgmPluginIdentifier = cgmDefaultModel.id
         updateGlucoseSource(
@@ -389,11 +462,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     }
 
     func saveConfigManager() {
-        guard let cgmM = cgmManager else {
-            return
-        }
-        // save the config in rawCGMManager
-        rawCGMManager = cgmM.rawValue
+        let snapshot = sourceSnapshot
+        guard let cgmM = snapshot.manager,
+              persistManager(ManagerWrite(cgmM, generation: snapshot.generation)) else { return }
 
         // sync with upload glucose
         settingsManager.settings.uploadGlucose = cgmM.shouldSyncToRemoteService
@@ -422,62 +493,69 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         newManager: CGMManagerUI?,
         expectedGeneration: UInt64?
     ) {
-        if let expectedGeneration, currentSourceGeneration() != expectedGeneration {
-            return
+        let previous = sourceSnapshot
+        let configChanged = previous.type != cgmGlucoseSourceType || previous.pluginId != cgmGlucosePluginId
+        let managerChanged = newManager.map { ($0 as AnyObject) !== (previous.manager as AnyObject?) } ?? false
+        if let expectedGeneration {
+            // A plugin callback can refresh its manager, never install a different
+            // source if the settings UI has already started switching to it.
+            guard previous.generation == expectedGeneration, !configChanged, !managerChanged else { return }
         }
-        // if changed, remove all calibrations
-        if self.cgmGlucoseSourceType != cgmGlucoseSourceType || self.cgmGlucosePluginId != cgmGlucosePluginId {
-            bumpSourceGeneration()
-            info(
-                .cgm,
-                "Glucose source changed to \(cgmGlucoseSourceType.rawValue)\(cgmGlucosePluginId.isEmpty ? "" : ", \(cgmGlucosePluginId)")"
-            )
+
+        var generation = previous.generation
+        if configChanged || managerChanged {
+            guard detachSource(previous) else { return }
+            generation &+= 1
+            if configChanged {
+                info(
+                    .cgm,
+                    "Glucose source changed to \(cgmGlucoseSourceType.rawValue)\(cgmGlucosePluginId.isEmpty ? "" : ", \(cgmGlucosePluginId)")"
+                )
+                persistManager(ManagerWrite(nil, generation: generation))
+            }
             removeCalibrations()
-            cgmManager?.cgmManagerDelegate = nil
-            cgmManager = nil
-            glucoseSource = nil
-        } else if let manager = newManager,
-                  (manager as AnyObject) !== cgmManager.map({ $0 as AnyObject }) {
-            bumpSourceGeneration()
-            cgmManager?.cgmManagerDelegate = nil
-            glucoseSource = nil
+            let configured = updateSourceState(generation) {
+                $0.type = cgmGlucoseSourceType
+                $0.pluginId = cgmGlucosePluginId
+                $0.manager = newManager
+            }
+            guard configured else { return }
         }
 
-        self.cgmGlucoseSourceType = cgmGlucoseSourceType
-        self.cgmGlucosePluginId = cgmGlucosePluginId
-
-        // if not plugin, manager is not changed and stay with the "old" value if the user come back to previous cgmtype
-        // if plugin, if the same pluginID, no change required because the manager is available
-        // if plugin, if not the same pluginID, need to reset the cgmManager
-        // if plugin and newManager provides, update cgmManager
+        // PluginSource also passes the current instance on a state update. Persist its
+        // state without clearing calibrations. Sensor starts have their own reset.
         if let manager = newManager {
-            cgmManager = manager
-            removeCalibrations()
-        } else if self.cgmGlucoseSourceType == .plugin, cgmManager == nil, let rawCGMManager = rawCGMManager {
-            cgmManager = cgmManagerFromRawValue(rawCGMManager)
-            updateManagerUnits(cgmManager)
-
+            guard persistManager(ManagerWrite(manager, generation: generation)) else { return }
+        } else if cgmGlucoseSourceType == .plugin, cgmManager == nil, let rawCGMManager {
+            let manager = cgmManagerFromRawValue(rawCGMManager)
+            guard updateSourceState(generation, { $0.manager = manager }) else { return }
+            guard persistManager(ManagerWrite(manager, generation: generation)) else { return }
+            updateManagerUnits(manager)
         } else {
             saveConfigManager()
         }
 
-        if glucoseSource == nil {
-            switch self.cgmGlucoseSourceType {
+        guard generation == currentSourceGeneration() else { return }
+        if configChanged || managerChanged || previous.source == nil {
+            let source: GlucoseSource?
+            switch cgmGlucoseSourceType {
             case .none:
-                glucoseSource = nil
+                source = nil
             case .xdrip:
-                glucoseSource = AppGroupSource(from: "xDrip", cgmType: .xdrip)
+                source = AppGroupSource(from: "xDrip", cgmType: .xdrip)
             case .nightscout:
-                glucoseSource = nightscoutManager
+                source = nightscoutManager
             case .simulator:
-                glucoseSource = simulatorSource
+                source = simulatorSource
             case .plugin:
-                glucoseSource = PluginSource(
+                source = PluginSource(
                     glucoseStorage: glucoseStorage,
                     glucoseManager: self,
                     deviceLogStore: deviceLogStore
                 )
             }
+            guard updateSourceState(generation, { $0.source = source }) else { return }
+            publishSourceStatus(source, generation: generation)
         }
 
         // Only an active plugin CGM with its own BLE connection can wake the app; otherwise the pump must heartbeat
@@ -498,10 +576,13 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     private func glucoseStoreAndHeartDecision(
         syncDate: Date,
         glucose: [BloodGlucose],
+        generation: UInt64,
         triggerHeartbeat: Bool = true
     ) async throws {
         // calibration add if required only for sensor
         let newGlucose = overcalibrate(entries: glucose.filter { $0.sgv != nil })
+        // A swap during syncDate() or calibration must not mix two sensors.
+        guard currentSourceGeneration() == generation else { return }
 
         var filteredByDate: [BloodGlucose] = []
         var filtered: [BloodGlucose] = []
@@ -517,7 +598,9 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         let calibrations = glucose.filter { $0.mbg != nil }
         if calibrations.isNotEmpty {
             debug(.cgm, "Storing \(calibrations.count) calibrations")
+            guard currentSourceGeneration() == generation else { return }
             try await glucoseStorage.storeGlucose(calibrations)
+            guard currentSourceGeneration() == generation else { return }
         }
 
         guard newGlucose.isNotEmpty else {
@@ -528,10 +611,12 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         if backfillGlucose.isNotEmpty {
             debug(.cgm, "Backfilling \(backfillGlucose.count) glucose readings")
             do {
+                guard currentSourceGeneration() == generation else { return }
                 try await glucoseStorage.backfillGlucose(backfillGlucose)
             } catch {
                 warning(.cgm, "Backfilling glucose failed", error: error)
             }
+            guard currentSourceGeneration() == generation else { return }
         }
 
         filteredByDate = newGlucose.filter { $0.dateString > syncDate }
@@ -548,21 +633,31 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
         }
         debug(.cgm, "Storing \(filtered.count) new glucose readings")
 
+        // Let an in-flight write finish. Do not start another side effect for
+        // a source that was replaced while storage was suspended.
+        guard currentSourceGeneration() == generation else { return }
         try await glucoseStorage.storeGlucose(filtered)
+        guard currentSourceGeneration() == generation else { return }
 
         if settingsManager.settings.smoothGlucose {
             let smoothingContext = CoreDataStack.shared.newTaskContext()
             smoothingContext.name = "smoothingGlucose"
-            await applyGlucoseSmoothing(context: smoothingContext)
+            await applyGlucoseSmoothing(context: smoothingContext, generation: generation)
         }
 
-        // Push the fresh reading schedule so the pump can align its BLE heartbeat
+        // Read timing from the same generation, including after smoothing.
+        let snapshot = sourceSnapshot
+        guard snapshot.generation == generation else { return }
+        let interval = snapshot.manager?.expectedGlucoseSampleInterval
+        let lastReadingDate = filtered.map(\.dateString).max()
+        guard currentSourceGeneration() == generation else { return }
         deviceDataManager.updatePumpBLEHeartbeat(
-            lastCGMReadingDate: filtered.map(\.dateString).max(),
-            expectedCGMReadingInterval: cgmManager?.expectedGlucoseSampleInterval
+            lastCGMReadingDate: lastReadingDate,
+            expectedCGMReadingInterval: interval
         )
 
         if triggerHeartbeat {
+            guard currentSourceGeneration() == generation else { return }
             deviceDataManager.heartbeat(date: Date())
         }
 
@@ -574,23 +669,13 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
     }
 
     private func overcalibrate(entries: [BloodGlucose]) -> [BloodGlucose] {
-        // overcalibrate
-        var overcalibration: ((Int) -> (Double))?
-
-        if let cal = calibrationService {
-            overcalibration = cal.calibrate
-        }
-
-        if let overcalibration = overcalibration {
-            return entries.map { entry in
-                var entry = entry
-                guard entry.glucose != nil else { return entry }
-                entry.glucose = Int(overcalibration(entry.glucose!))
-                entry.sgv = Int(overcalibration(entry.sgv!))
-                return entry
-            }
-        } else {
-            return entries
+        guard let calibrate = calibrationService?.calibrationSnapshot() else { return entries }
+        return entries.map { entry in
+            var entry = entry
+            guard let glucose = entry.glucose, let sgv = entry.sgv else { return entry }
+            entry.glucose = Int(calibrate(glucose))
+            entry.sgv = Int(calibrate(sgv))
+            return entry
         }
     }
 }
@@ -679,12 +764,13 @@ extension BaseFetchGlucoseManager {
 
     /// Writes the UKF's values to `smoothedGlucose` and logs them beside the exponential smoother's for
     /// comparison. UI and alerts keep using `glucose`.
-    func applyGlucoseSmoothing(context: NSManagedObjectContext) async {
+    func applyGlucoseSmoothing(context: NSManagedObjectContext, generation: UInt64? = nil) async {
         let startTime = Date()
         do {
             let objectIDs = try await fetchGlucose(context: context)
 
             try await context.perform {
+                if let generation, self.currentSourceGeneration() != generation { return }
                 let glucoseReadings = objectIDs.compactMap {
                     context.object(with: $0) as? GlucoseStored
                 }

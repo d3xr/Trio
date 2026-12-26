@@ -122,13 +122,23 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
         let suppressExternalUploads = self.suppressExternalUploads()
 
         try await context.perform {
-            // Get new glucose values that don't exist yet
-            let newGlucose = self.filterGlucoseValues(
-                clamped,
+            // A manual calibration and a sensor reading may share a timestamp.
+            // Deduplicate each against its own kind, including mixed replays.
+            let sensor = self.filterGlucoseValues(
+                clamped.filter { $0.mbg == nil },
                 fetchRequest: GlucoseStored.fetchRequest(),
                 timeBuffer: 1,
+                predicate: .cgmGlucose,
                 context: context
             )
+            let manual = self.filterGlucoseValues(
+                clamped.filter { $0.mbg != nil },
+                fetchRequest: GlucoseStored.fetchRequest(),
+                timeBuffer: 1,
+                predicate: NSPredicate(format: "isManual == YES"),
+                context: context
+            )
+            let newGlucose = sensor + manual
             guard !newGlucose.isEmpty else { return }
 
             do {
@@ -281,7 +291,7 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
     private func configureGlucoseEntry(_ entry: GlucoseStored, with glucose: BloodGlucose,
                                        suppressExternalUploads: Bool) {
         entry.id = UUID()
-        entry.glucose = Int16(glucose.glucose ?? 0)
+        entry.glucose = Int16(clamping: glucose.glucose ?? glucose.mbg ?? 0)
         entry.date = glucose.dateString
         entry.direction = glucose.direction?.rawValue
         entry.isManual = glucose.mbg != nil

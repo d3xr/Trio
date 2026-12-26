@@ -3,6 +3,48 @@ import CoreData
 import Foundation
 
 final class OpenAPS {
+    struct TherapyInputs: Equatable {
+        let basalProfile: RawJSON
+        let carbRatios: RawJSON
+        let insulinSensitivities: RawJSON
+        let bgTargets: RawJSON
+
+        static func read(from storage: FileStorage) -> Self {
+            var basal, ratios, sensitivities, targets: RawJSON?
+            // TherapyProfileManager.writeLive replaces these four files together.
+            storage.transaction { files in
+                basal = files.retrieveRaw(Settings.basalProfile)
+                ratios = files.retrieveRaw(Settings.carbRatios)
+                sensitivities = files.retrieveRaw(Settings.insulinSensitivities)
+                targets = files.retrieveRaw(Settings.bgTargets)
+            }
+            return Self(
+                basalProfile: basal ?? OpenAPS.defaults(for: Settings.basalProfile),
+                carbRatios: ratios ?? OpenAPS.defaults(for: Settings.carbRatios),
+                insulinSensitivities: sensitivities ?? OpenAPS.defaults(for: Settings.insulinSensitivities),
+                bgTargets: targets ?? OpenAPS.defaults(for: Settings.bgTargets)
+            )
+        }
+    }
+
+    struct PreparedProfile {
+        let profile: Profile
+        let basalProfile: [BasalProfileEntry]
+        let tempTargets: [TempTarget]
+        let preferences: Preferences
+    }
+
+    static func profileForCalculation(_ prepared: PreparedProfile?, storage: FileStorage) throws -> (Profile, [BasalProfileEntry]) {
+        if let prepared { return (prepared.profile, prepared.basalProfile) }
+        // Standalone simulations can use a persisted profile. Older profiles
+        // without an embedded basal schedule still need the separate file.
+        let profile = try JSONBridge.profile(from: storage.retrieveRaw(Settings.profile) ?? defaults(for: Settings.profile))
+        let basal = try profile.basalprofile ?? JSONBridge.basalProfile(
+            from: storage.retrieveRaw(Settings.basalProfile) ?? defaults(for: Settings.basalProfile)
+        )
+        return (profile, basal)
+    }
+
     private let processQueue = DispatchQueue(label: "OpenAPS.processQueue", qos: .utility)
 
     private let storage: FileStorage
@@ -244,6 +286,7 @@ final class OpenAPS {
 
     func determineBasal(
         for dosingMode: DosingMode,
+        preparedProfile: PreparedProfile? = nil,
         currentTemp: TempBasal,
         supportedBasalRates: [Decimal],
         shouldSmoothGlucose: Bool,
@@ -264,8 +307,7 @@ final class OpenAPS {
             carbsDate: simulatedCarbsDate
         )
 
-        // second, independent read into the algorithm; needs the same clamp as the profile
-        var preferences = (await storage.retrieveAsync(OpenAPS.Settings.preferences, as: Preferences.self) ?? Preferences())
+        var preferences = (preparedProfile?.preferences ?? storage.retrieve(Settings.preferences, as: Preferences.self) ?? Preferences())
             .clamped(for: dosingMode)
         let glucoseFetchHours = preferences.maxMealAbsorptionTime + 0.5 // MMAT + half hour buffer
         async let glucoseFetch = glucoseStorage.getGlucoseForAlgorithm(
@@ -274,8 +316,6 @@ final class OpenAPS {
         )
 
         async let prepareTrioCustomOrefVariables = prepareTrioCustomOrefVariables(on: context)
-        async let profileAsync = loadFileFromStorageAsync(name: Settings.profile)
-        async let basalAsync = loadFileFromStorageAsync(name: Settings.basalProfile)
         async let autosenseAsync = loadFileFromStorageAsync(name: Settings.autosense)
         async let hasSufficientTddForDynamic = tddStorage.hasSufficientTDD()
 
@@ -285,8 +325,6 @@ final class OpenAPS {
             carbs,
             glucose,
             rawTrioCustomOrefVariables,
-            rawProfile,
-            rawBasalProfile,
             rawAutosens,
             hasSufficientTdd
         ) = await (
@@ -294,19 +332,16 @@ final class OpenAPS {
             try carbsFetch,
             try glucoseFetch,
             try prepareTrioCustomOrefVariables,
-            profileAsync,
-            basalAsync,
             autosenseAsync,
             try hasSufficientTddForDynamic
         )
 
-        // Decode the JSON-at-rest inputs into native models at the call boundary.
-        var profile = try JSONBridge.profile(from: rawProfile)
+        let (generatedProfile, basalProfile) = try Self.profileForCalculation(preparedProfile, storage: storage)
+        var profile = generatedProfile
         // pump capability is injected here rather than persisted, so it can never go stale
         profile.supportedBasalRates = supportedBasalRates
         // derived here, not baked into profile.json, which the JS parity goldens compare
         profile.suspendOnly = dosingMode.automation == .hypoSuspendOnly
-        let basalProfile = try JSONBridge.basalProfile(from: rawBasalProfile)
         let autosens = try JSONBridge.autosens(from: rawAutosens.isEmpty ? .null : rawAutosens)
         let trioCustomOrefVariables = try JSONBridge.trioCustomOrefVariables(from: rawTrioCustomOrefVariables)
 
@@ -358,6 +393,7 @@ final class OpenAPS {
         )
 
         if var determination = orefDetermination, let deliverAt = determination.deliverAt {
+            Self.applyAutomaticBolusPermission(to: &determination, for: dosingMode)
             // set both timestamp and deliverAt to the SAME date; this will be updated for timestamp once it is enacted
             // AAPS does it the same way! we'll follow their example!
             determination.timestamp = deliverAt
@@ -380,6 +416,25 @@ final class OpenAPS {
             warning(.algorithm, "No determination produced\(orefDetermination == nil ? "" : ": missing delivery time")")
             throw APSError.apsError(message: "No determination data.")
         }
+    }
+
+    static func applyAutomaticBolusPermission(to determination: inout Determination, for mode: DosingMode) {
+        // With negative IOB, maxIOB = 0 can still leave room for an SMB. The
+        // same engine branch computes a protective low temp, which we keep.
+        guard mode.automation == .reductionsOnly || mode.automation == .hypoSuspendOnly,
+              let amount = determination.units, amount > 0 else { return }
+        determination.units = nil
+        determination.reason = reasonWithoutAutomaticBolus(
+            determination.reason, note: "Automatic bolus disabled by dosing mode."
+        )
+    }
+
+    static func reasonWithoutAutomaticBolus(_ reason: String, note: String) -> String {
+        // The numeric text can differ from the decimal value read back from Core Data.
+        let remaining = reason.replacingOccurrences(
+            of: #"Microbolusing \S+U\.\s*"#, with: "", options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return remaining.isEmpty ? note : remaining + " " + note
     }
 
     func prepareTrioCustomOrefVariables(on context: NSManagedObjectContext) async throws -> RawJSON {
@@ -448,7 +503,7 @@ final class OpenAPS {
         }
     }
 
-    func autosense(shouldSmoothGlucose: Bool) async throws -> Autosens? {
+    func autosense(shouldSmoothGlucose: Bool, preparedProfile: PreparedProfile) async throws -> Autosens? {
         debug(.algorithm, "Start autosens")
         let sampledAt = Date()
 
@@ -462,33 +517,21 @@ final class OpenAPS {
             shouldSmoothGlucose: shouldSmoothGlucose,
             fetchHours: 24
         )
-        async let getProfile = loadFileFromStorageAsync(name: Settings.profile)
-        async let getBasalProfile = loadFileFromStorageAsync(name: Settings.basalProfile)
-        async let getTempTargets = loadFileFromStorageAsync(name: Settings.tempTargets)
-
         // Await the results of asynchronous tasks
-        let (pumpHistory, carbs, glucose, rawProfile, rawBasalProfile, rawTempTargets) = await (
+        let (pumpHistory, carbs, glucose) = await (
             try parsePumpHistory(on: context, await pumpHistoryObjectIDs),
             try carbsFetch,
-            try glucoseFetch,
-            getProfile,
-            getBasalProfile,
-            getTempTargets
+            try glucoseFetch
         )
-
-        // Decode the JSON-at-rest inputs into native models at the call boundary.
-        let profile = try JSONBridge.profile(from: rawProfile)
-        let basalProfile = try JSONBridge.basalProfile(from: rawBasalProfile)
-        let tempTargets = try JSONBridge.tempTargets(from: rawTempTargets)
 
         // Autosense
         var autosens = try autosense(
             glucose: glucose,
             pumpHistory: pumpHistory,
-            basalProfile: basalProfile,
-            profile: profile,
+            basalProfile: preparedProfile.basalProfile,
+            profile: preparedProfile.profile,
             carbs: carbs,
-            tempTargets: tempTargets,
+            tempTargets: preparedProfile.tempTargets,
             clock: Date()
         )
 
@@ -499,25 +542,14 @@ final class OpenAPS {
         return autosens
     }
 
-    func createProfiles(for dosingMode: DosingMode) async throws {
+    @discardableResult func createProfiles(for dosingMode: DosingMode) async throws -> PreparedProfile {
         let context = newContext("createProfiles")
 
         // Load required settings and profiles asynchronously
         async let getPumpSettings = loadFileFromStorageAsync(name: Settings.settings)
-        async let getBGTargets = loadFileFromStorageAsync(name: Settings.bgTargets)
-        async let getBasalProfile = loadFileFromStorageAsync(name: Settings.basalProfile)
-        async let getInsulinSensitivities = loadFileFromStorageAsync(name: Settings.insulinSensitivities)
-        async let getCarbRatios = loadFileFromStorageAsync(name: Settings.carbRatios)
         async let getTempTargets = loadFileFromStorageAsync(name: Settings.tempTargets)
-
-        let (pumpSettings, bgTargets, basalProfile, insulinSensitivities, carbRatios, tempTargets) = await (
-            getPumpSettings,
-            getBGTargets,
-            getBasalProfile,
-            getInsulinSensitivities,
-            getCarbRatios,
-            getTempTargets
-        )
+        let inputs = TherapyInputs.read(from: storage)
+        let (pumpSettings, tempTargets) = await (getPumpSettings, getTempTargets)
 
         // Retrieve user preferences, or set defaults if not available
         let preferences = storage.retrieve(OpenAPS.Settings.preferences, as: Preferences.self) ?? Preferences()
@@ -564,14 +596,11 @@ final class OpenAPS {
 
         let clock = Date()
         do {
-            // Decode the raw settings into native models. The bundled-defaults
-            // fallback still happens in loadFileFromStorageAsync above, so decoding
-            // here preserves the same behavior it previously had inside makeProfile.
             let pumpSettings = try JSONBridge.pumpSettings(from: pumpSettings)
-            let bgTargets = try JSONBridge.bgTargets(from: bgTargets)
-            let basalProfile = try JSONBridge.basalProfile(from: basalProfile)
-            let insulinSensitivities = try JSONBridge.insulinSensitivities(from: insulinSensitivities)
-            let carbRatios = try JSONBridge.carbRatios(from: carbRatios)
+            let bgTargets = try JSONBridge.bgTargets(from: inputs.bgTargets)
+            let basalProfile = try JSONBridge.basalProfile(from: inputs.basalProfile)
+            let insulinSensitivities = try JSONBridge.insulinSensitivities(from: inputs.insulinSensitivities)
+            let carbRatios = try JSONBridge.carbRatios(from: inputs.carbRatios)
             let tempTargets = try JSONBridge.tempTargets(from: tempTargets)
 
             let pumpProfile = try ProfileGenerator.generate(
@@ -599,6 +628,7 @@ final class OpenAPS {
             // Save the profiles
             await storage.saveAsync(pumpProfile, as: Settings.pumpProfile)
             await storage.saveAsync(profile, as: Settings.profile)
+            return PreparedProfile(profile: profile, basalProfile: basalProfile, tempTargets: tempTargets, preferences: preferences)
         } catch {
             warning(.algorithm, "Creating profiles failed", error: error)
             throw error
