@@ -26,7 +26,7 @@ def main():
     args = parser.parse_args()
     root = args.repo.resolve()
     walnut = (args.walnut or root.parent / "Walnut").resolve()
-    base_trio, _ = resolve_baseline(root, walnut)
+    base_trio, _, _ = resolve_baseline(root, walnut)
     check(root, walnut)
     git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root)]
     subprocess.run([*git, "diff", "--no-ext-diff", "--no-textconv", "--exit-code", "--stat", base_trio, "--", *HOST_PATHS], check=True)
@@ -35,7 +35,7 @@ def main():
         raise SystemExit("Untracked file in protected host paths")
     # Trio++ revalidates the session of each queued batch and preserves the host Nightscout opt-in.
     fetch = root / "Trio/Sources/APS/FetchGlucoseManager.swift"
-    if fetch.is_symlink() or hashlib.sha256(fetch.read_bytes()).hexdigest() != "8b31959c013b77499c19bd063a2c06d4ba51f4a22c1e0c1db42da17b640ccba7":
+    if fetch.is_symlink() or hashlib.sha256(fetch.read_bytes()).hexdigest() != "cf12cca3a8116762ba77df36e5d7c6bbcf2bdb2b05a4115c0394567c95c08d0c":
         raise SystemExit("Unexpected change to the session-aware glucose fetch path")
     print("Build 48 storage, device manager and bolus paths unchanged. Session-aware glucose fetch matches reference.")
 

@@ -314,6 +314,16 @@ final class BaseFetchGlucoseManager: FetchGlucoseManager, Injectable {
                 )
             } catch {
                 debug(.pump, "Failed to store glucose from CGM manager: \(error)")
+                if currentSourceGeneration() == generation,
+                   let trioPlus = sourceSnapshot.manager as? TrioPlusCGMManager {
+                    let durableLast = glucoseStorage.lastGlucoseDate()
+                    let expectedDelivery = trioPlus.controller.deliveryGeneration
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.currentSourceGeneration() == generation else { return }
+                        if let expectedDelivery, !trioPlus.controller.canDeliver(expectedDelivery) { return }
+                        trioPlus.controller.noteHostWriteFailure(fallbackLastGlucoseDate: durableLast)
+                    }
+                }
             }
         }
     }
@@ -813,6 +823,7 @@ extension BaseFetchGlucoseManager {
     /// `smootherLock` and saved under `ukfStateKey` so it survives a restart.
     private static let smootherLock = NSLock()
     private static let ukfStateKey = "adaptiveSmoothing.ukfPersistedState"
+    private static let ukfPendingResetKey = "adaptiveSmoothing.ukfPendingSensorChange"
     /// Set from the CGM sensor-start path; the next pass resets learning, as AAPS does on SENSOR_CHANGE.
     private static var pendingSensorChange = false
     private static var didRestoreUkfState = false
@@ -820,8 +831,9 @@ extension BaseFetchGlucoseManager {
 
     private static func makeSharedSmoother() -> UnscentedKalmanFilter {
         UnscentedKalmanFilter(sensorChangedSinceLastCall: {
-            let changed = pendingSensorChange
+            let changed = pendingSensorChange || UserDefaults.standard.bool(forKey: ukfPendingResetKey)
             pendingSensorChange = false
+            UserDefaults.standard.removeObject(forKey: ukfPendingResetKey)
             return changed
         })
     }
@@ -829,6 +841,8 @@ extension BaseFetchGlucoseManager {
     static func notifySensorChange() {
         smootherLock.lock()
         pendingSensorChange = true
+        UserDefaults.standard.removeObject(forKey: ukfStateKey)
+        UserDefaults.standard.set(true, forKey: ukfPendingResetKey)
         smootherLock.unlock()
     }
 
@@ -839,8 +853,19 @@ extension BaseFetchGlucoseManager {
         pendingSensorChange = false
         didRestoreUkfState = true
         UserDefaults.standard.removeObject(forKey: ukfStateKey)
+        UserDefaults.standard.removeObject(forKey: ukfPendingResetKey)
         smootherLock.unlock()
     }
+
+    #if DEBUG
+        static func simulateProcessRestartForUkfTesting() {
+            smootherLock.lock()
+            sharedSmoother = makeSharedSmoother()
+            pendingSensorChange = false
+            didRestoreUkfState = false
+            smootherLock.unlock()
+        }
+    #endif
 
     /// `data` is oldest-first. Runs on the context queue; static to avoid capturing self.
     static func applySmoothingAndStore(glucoseReadings data: [GlucoseStored]) {

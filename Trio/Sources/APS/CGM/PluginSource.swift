@@ -380,7 +380,7 @@ extension PluginSource: CGMManagerDelegate {
                 let session = trioPlusManager.stateSnapshot.session
                 sensorActivatedAt = session.sensorStart
                 sensorStartDate = session.sensorStart
-                sensorTransmitterID = session.sensorIdentifier
+                sensorTransmitterID = session.model.displayName
             }
 
             // isDisplayOnly means "shifted for visual consistency after calibration"

@@ -986,7 +986,9 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
     private func performUploadGlucose() async {
         do {
             try await uploadGlucose(glucoseStorage.getGlucoseNotYetUploadedToNightscout())
-            try await uploadNonCoreDataTreatments(glucoseStorage.getCGMStateNotYetUploadedToNightscout())
+            if settingsManager.settings.uploadGlucose, glucoseManager?.shouldSyncToRemoteService ?? false {
+                try await uploadNonCoreDataTreatments(glucoseStorage.getCGMStateNotYetUploadedToNightscout())
+            }
         } catch {
             warning(.nightscout, "Failed to load pending glucose for upload", error: error)
         }

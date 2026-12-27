@@ -34,10 +34,22 @@ open class TrioPlusCGMManager: CGMManager, @unchecked Sendable {
     private var reconnectOnAttach = false
     private var pendingDelivery: (generation: UInt64, readings: [AcceptedReading])?
     private func hostDidAttach() {
-        guard cgmManagerDelegate != nil else { return }
+        guard let delegate = cgmManagerDelegate else { return }
         if reconnectOnAttach {
             reconnectOnAttach = false
             if !controller.state.userDisconnected, !controller.isRunning { controller.connect() }
+        }
+        // Reconcile persisted watermark with the host's durable GlucoseStorage immediately on attach
+        // so readings accepted just before an interrupted save or crash can be retried.
+        let queue: DispatchQueue = delegateQueue ?? .main
+        queue.async { [weak self] in
+            guard let self, let attached = self.cgmManagerDelegate, (attached as AnyObject) === (delegate as AnyObject) else { return }
+            let hostLast = attached.startDateToFilterNewData(for: self)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.controller.adoptHostLastGlucose(hostLast)
+                self.refreshSnapshot()
+            }
         }
         guard let pending = pendingDelivery else { return }
         pendingDelivery = nil

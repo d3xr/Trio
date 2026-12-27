@@ -16,7 +16,7 @@ Usage: app_manifest.py --app <Trio.app> --trio-root <Trio+ checkout> --output <m
 import argparse, hashlib, json, plistlib, re, subprocess, sys
 from pathlib import Path
 
-SEAMS = [b'configureLifetimeTest', b'beginLifetimeTest', b'lifetimeTestWrite', b'aidexTestSubmit', b'pendingGlucoseBatchesForTesting']
+SEAMS = [b'configureLifetimeTest', b'beginLifetimeTest', b'lifetimeTestWrite', b'aidexTestSubmit', b'pendingGlucoseBatchesForTesting', b'simulateProcessRestartForUkfTesting']
 PLUGINS = [b'TrioPlusOttaiCGM', b'TrioPlusGS1CGM', b'TrioPlusAidexCGM']
 
 

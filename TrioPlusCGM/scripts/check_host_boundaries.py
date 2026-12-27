@@ -10,8 +10,10 @@ BUILD_48 = "e3796c4e52c9bbc111298aa5480b4d0423f96114"
 GITHUB_BUILD_48 = "5665981769b6f4cc54e4f967db3c0e972802c3dd"
 WALNUT_48 = "93455d349a4833d52c85465a84066ae49bfe0d50"
 GITHUB_WALNUT_48 = "d42687c44dbf8d0c7b1af4325f369b64e45680e7"
+WALNUT_50 = "55f0b365be7b2adb9b77f5115a1f28cd3135b451"
+GITHUB_WALNUT_50 = "d0950ca94ec07d64ae88df4980a604cafec6851f"
 BUILD_46 = BUILD_48
-WALNUT_46 = WALNUT_48
+WALNUT_46 = WALNUT_50
 LINK = "Vendor/Walnut"
 APS = "Trio/Sources/APS/"
 PROTECTED = [APS + "APSManager.swift", APS + "OpenAPS", APS + "OpenAPSSwift",
@@ -72,14 +74,17 @@ def verify_tree(root, revision, paths, *, walnut=False):
 
 
 def resolve_baseline(trio, walnut):
-    for t_rev, w_rev in ((BUILD_48, WALNUT_48), (GITHUB_BUILD_48, GITHUB_WALNUT_48)):
+    for t_rev, w_base, w_cur in (
+        (BUILD_48, WALNUT_48, WALNUT_50),
+        (GITHUB_BUILD_48, GITHUB_WALNUT_48, GITHUB_WALNUT_50),
+    ):
         try:
             git(trio, "cat-file", "-e", f"{t_rev}^{{commit}}")
-            git(walnut, "cat-file", "-e", f"{w_rev}^{{commit}}")
-            return t_rev, w_rev
+            git(walnut, "cat-file", "-e", f"{w_cur}^{{commit}}")
+            return t_rev, w_base, w_cur
         except subprocess.CalledProcessError:
             continue
-    raise SystemExit("Missing Build 48 baseline commits in Trio+ or Walnut")
+    raise SystemExit("Missing Build 48/50 baseline commits in Trio+ or Walnut")
 
 
 def check(trio, walnut):
@@ -88,25 +93,26 @@ def check(trio, walnut):
     for repo in (trio, walnut):
         require((repo / ".git").exists() and Path(git(repo, "rev-parse", "--show-toplevel").decode().strip()).resolve() == repo,
                 f"Missing checkout: {repo}")
-    base_trio, base_walnut = resolve_baseline(trio, walnut)
+    base_trio, base_walnut, cur_walnut = resolve_baseline(trio, walnut)
     has_vendor_checkout = (vendor / ".git").exists()
     if has_vendor_checkout:
         require(Path(git(vendor, "rev-parse", "--show-toplevel").decode().strip()).resolve() == vendor,
                 f"Invalid vendor checkout: {vendor}")
-    for revision in (base_trio, "HEAD"):
-        require(git(trio, "ls-tree", revision, "--", LINK).decode().strip()
-                == f"160000 commit {base_walnut}\t{LINK}", f"Wrong Walnut gitlink in {revision}")
+    require(git(trio, "ls-tree", base_trio, "--", LINK).decode().strip()
+            == f"160000 commit {base_walnut}\t{LINK}", f"Wrong Walnut gitlink in {base_trio}")
+    require(git(trio, "ls-tree", "HEAD", "--", LINK).decode().strip()
+            == f"160000 commit {cur_walnut}\t{LINK}", "Wrong Walnut gitlink in HEAD")
     require(git(trio, "ls-files", "--stage", "--", LINK).decode().strip()
-            == f"160000 {base_walnut} 0\t{LINK}", "Wrong staged Walnut gitlink")
+            == f"160000 {cur_walnut} 0\t{LINK}", "Wrong staged Walnut gitlink")
     count = verify_tree(trio, base_trio, PROTECTED)
     walnut_repos = (walnut, vendor) if has_vendor_checkout else (walnut,)
     for repo in walnut_repos:
-        require(git(repo, "rev-parse", "HEAD").decode().strip() == base_walnut, f"Wrong Walnut revision: {repo}")
+        require(git(repo, "rev-parse", "HEAD").decode().strip() == cur_walnut, f"Wrong Walnut revision: {repo}")
         require(not git(repo, "status", "--porcelain", "--untracked-files=all"), f"Dirty Walnut checkout: {repo}")
-        verify_tree(repo, base_walnut, ["Sources", "Tests", "ios", "scripts"], walnut=True)
+        verify_tree(repo, cur_walnut, ["Sources", "Tests", "ios", "scripts"], walnut=True)
         subprocess.run([sys.executable, "-IB", str(repo / "scripts/guard.py")], check=True)
     mode = "two Walnut trees" if has_vendor_checkout else "Walnut tree + gitlink"
-    print(f"Build 48 verified: {count} protected Trio files, {mode} ({base_walnut[:7]})")
+    print(f"Build 48/50 verified: {count} protected Trio files, {mode} ({cur_walnut[:7]})")
 
 
 if __name__ == "__main__":

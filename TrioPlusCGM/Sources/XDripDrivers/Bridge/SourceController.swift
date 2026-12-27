@@ -72,6 +72,8 @@ public final class SourceController {
     private var bridge: XDripDriverBridge?
     private var stopped = false
     private var gate: ReadingGate
+    private var needsHostWatermarkReconciliation: Bool
+    private var liveAcceptedMaxDate: Date?
     // Protected separately from main-queue state so a queued LoopKit delivery can be revoked.
     private let delivery = CGMDeliveryGate()
     public var deliveryGeneration: UInt64? { delivery.token() }
@@ -106,6 +108,7 @@ public final class SourceController {
         self.now = now
         self.makeBridge = makeBridge
         gate = ReadingGate(lastDeliveredDate: state.lastDeliveredDate)
+        needsHostWatermarkReconciliation = state.lastDeliveredDate != nil
         supervisor = ConnectionSupervisor(now: now())
         supervisor.noteUserDisconnect(state.userDisconnected, at: now())
         if let last = state.latest?.date { supervisor.noteReading(at: last) }
@@ -132,6 +135,8 @@ public final class SourceController {
         stopBridge()
         state = SourceState(model: currentModel, identity: SensorIdentity(primary: id))
         state.lastDeliveredDate = gate.lastDeliveredDate
+        needsHostWatermarkReconciliation = false
+        liveAcceptedMaxDate = gate.lastDeliveredDate
         diagnostics.removeAll()
         supervisor = ConnectionSupervisor(now: now())
         return startBridge(reason: "Sensor changed") == nil
@@ -361,6 +366,8 @@ public final class SourceController {
 
     private func clearGS1Selection() {
         delivery.invalidate()
+        needsHostWatermarkReconciliation = false
+        liveAcceptedMaxDate = nil
         state.gs1StartAuthorized = false
         state.session = SensorSession(model: .sibionicsGS1CN, sensorIdentifier: state.identity.primary)
         state.latest = nil
@@ -379,8 +386,27 @@ public final class SourceController {
 
     /// Adopt the newest glucose date Trio already holds (source switch or restore).
     public func adoptHostLastGlucose(_ date: Date?) {
+        if needsHostWatermarkReconciliation {
+            needsHostWatermarkReconciliation = false
+            let effective = [date, liveAcceptedMaxDate].compactMap { $0 }.max()
+            gate = ReadingGate(configuration: gate.configuration, lastDeliveredDate: effective)
+            state.lastDeliveredDate = gate.lastDeliveredDate
+            return
+        }
         gate.adoptHostLastGlucose(date)
         state.lastDeliveredDate = gate.lastDeliveredDate
+    }
+
+    /// Rolls back the delivery watermark after a live host storage error so the missed reading can retry.
+    public func noteHostWriteFailure(fallbackLastGlucoseDate: Date?) {
+        needsHostWatermarkReconciliation = false
+        liveAcceptedMaxDate = fallbackLastGlucoseDate
+        gate = ReadingGate(configuration: gate.configuration, lastDeliveredDate: fallbackLastGlucoseDate)
+        state.lastDeliveredDate = fallbackLastGlucoseDate
+        if let latest = state.latest, fallbackLastGlucoseDate.map({ latest.date > $0 }) ?? true {
+            state.latest = nil
+        }
+        changed()
     }
 
     /// Called every minute by the host and on BLE heartbeats.
@@ -447,6 +473,7 @@ public final class SourceController {
                 log("Missed readings: \(Int(gap.duration / 60)) min gap ending \(Self.time(gap.to))")
             }
             if let newest = result.accepted.last {
+                liveAcceptedMaxDate = max(liveAcceptedMaxDate ?? newest.date, newest.date)
                 state.latest = .init(date: newest.date, mgdl: newest.mgdl, ratePerMinute: newest.ratePerMinute)
                 supervisor.noteReading(at: newest.date)
                 if state.session.observedState == .unknown || state.session.observedState == .warmingUp {
@@ -457,9 +484,11 @@ public final class SourceController {
             }
         case let .sensorStart(start, confirmed):
             guard start <= date.addingTimeInterval(300) else { log("Ignored a sensor start in the future"); break }
+            let previousStart = state.session.sensorStart
             if let requested = state.aidexResetRequestedAt {
                 guard model == .aidex, confirmed, start >= requested.addingTimeInterval(-120),
                       start > (state.session.sensorStart ?? .distantPast) else { break }
+                delivery.invalidate()
                 state.aidexResetRequestedAt = nil
                 state.session.observedState = .unknown
                 state.session.lastCommand = nil
@@ -482,6 +511,10 @@ public final class SourceController {
             let inWarmup = date < start.addingTimeInterval(state.session.warmup)
             if state.session.observedState != .ended, state.session.observedState != .expired {
                 state.session.observedState = inWarmup ? .warmingUp : .active
+            }
+            let startChanged = previousStart.map { abs($0.timeIntervalSince(start)) > 120 } == true
+            if startChanged || (previousStart == nil && !state.session.lifecycle(at: date).allowsGlucose) {
+                delivery.invalidate()
             }
             if confirmed, var command = state.session.lastCommand, command.kind == .activate, command.isOpen, start >= command.requestedAt.addingTimeInterval(-120) {
                 command.confirm(at: date, detail: "Sensor reports a session start")
