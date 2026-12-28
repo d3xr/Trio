@@ -61,4 +61,53 @@ import Testing
         let batch = (0 ..< 3).map { reading(at: now.addingTimeInterval(Double($0) * 5 * 60)) }
         #expect(BaseNightscoutManager.readings(batch, notIn: []).count == 3)
     }
+
+    @Test("Marks watch-uploaded readings and completed chunks when a later chunk fails")
+    func marksCompletedChunksBeforeFailure() async {
+        let all = (0 ..< 5).map { reading(at: now.addingTimeInterval(Double($0) * 5 * 60)) }
+        let lacking = Array(all.dropFirst())
+        var uploadedChunks: [[String]] = []
+        var markedBatches: [[String]] = []
+
+        do {
+            try await BaseNightscoutManager.uploadGlucoseInChunks(
+                all,
+                lacking: lacking,
+                batchSize: 2,
+                uploadChunk: { chunk in
+                    if uploadedChunks.count == 1 {
+                        throw URLError(.timedOut)
+                    }
+                    uploadedChunks.append(chunk.map(\.id))
+                },
+                markUploaded: { batch in
+                    markedBatches.append(batch.map(\.id))
+                }
+            )
+            #expect(Bool(false), "Expected the second chunk upload to fail.")
+        } catch {
+            #expect((error as? URLError)?.code == .timedOut)
+        }
+
+        #expect(uploadedChunks == [[all[1].id, all[2].id]])
+        #expect(markedBatches == [[all[0].id], [all[1].id, all[2].id]])
+    }
+
+    @Test("Marks every chunk uploaded in order when all batches succeed")
+    func marksAllChunksOnSuccess() async throws {
+        let all = (0 ..< 4).map { reading(at: now.addingTimeInterval(Double($0) * 5 * 60)) }
+        var markedBatches: [[String]] = []
+
+        try await BaseNightscoutManager.uploadGlucoseInChunks(
+            all,
+            lacking: all,
+            batchSize: 2,
+            uploadChunk: { _ in },
+            markUploaded: { batch in
+                markedBatches.append(batch.map(\.id))
+            }
+        )
+
+        #expect(markedBatches == [[all[0].id, all[1].id], [all[2].id, all[3].id]])
+    }
 }

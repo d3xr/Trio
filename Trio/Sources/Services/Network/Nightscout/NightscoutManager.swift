@@ -965,13 +965,12 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
         do {
             let new = try await readingsNightscoutLacks(glucose, nightscout: nightscout)
 
-            // Upload in Batches of 100
-            for chunk in new.chunks(ofCount: 100) {
-                try await nightscout.uploadGlucose(Array(chunk))
-            }
-
-            // If successful, update the isUploadedToNS property of the GlucoseStored objects
-            await updateGlucoseAsUploaded(glucose)
+            try await Self.uploadGlucoseInChunks(
+                glucose,
+                lacking: new,
+                uploadChunk: { try await nightscout.uploadGlucose($0) },
+                markUploaded: { await updateGlucoseAsUploaded($0) }
+            )
 
             info(.nightscout, "Uploaded \(new.count) glucose values" + (
                 new.count < glucose.count ?
@@ -979,6 +978,28 @@ final class BaseNightscoutManager: NightscoutManager, Injectable {
             ))
         } catch {
             warning(.nightscout, "Upload of \(glucose.count) glucose values failed", error: error)
+        }
+    }
+
+    static func uploadGlucoseInChunks(
+        _ glucose: [BloodGlucose],
+        lacking new: [BloodGlucose],
+        batchSize: Int = 100,
+        uploadChunk: ([BloodGlucose]) async throws -> Void,
+        markUploaded: ([BloodGlucose]) async -> Void
+    ) async throws {
+        if new.count < glucose.count {
+            let pendingIDs = Set(new.map(\.id))
+            let alreadyOnServer = glucose.filter { !pendingIDs.contains($0.id) }
+            if alreadyOnServer.isNotEmpty {
+                await markUploaded(alreadyOnServer)
+            }
+        }
+
+        for chunk in new.chunks(ofCount: batchSize) {
+            let batch = Array(chunk)
+            try await uploadChunk(batch)
+            await markUploaded(batch)
         }
     }
 
