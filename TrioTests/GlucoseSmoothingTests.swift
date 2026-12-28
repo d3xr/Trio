@@ -444,6 +444,45 @@ import Testing
         )
     }
 
+    @Test("Pending UKF sensor-change reset survives an app restart during warm-up")
+    func testPendingSensorChangeSurvivesRestart() async throws {
+        let stateKey = "adaptiveSmoothing.ukfPersistedState"
+        let pendingKey = "adaptiveSmoothing.ukfPendingSensorChange"
+        let t0 = Date().addingTimeInterval(-6 * 3600)
+
+        // Old sensor with high noise so learnedR rises above the initial default (25.0).
+        let noisyValues: [Int16] = (0 ..< 24).map { $0.isMultiple(of: 2) ? 90 : 148 }
+        let noisyDates = noisyValues.indices.map { t0.addingTimeInterval(Double($0) * 5 * 60) }
+        await createGlucoseSequence(values: noisyValues, dates: noisyDates, isManual: false)
+        await fetchGlucoseManager.applyGlucoseSmoothing(context: testContext)
+
+        let beforeData = try #require(UserDefaults.standard.data(forKey: stateKey))
+        let stateBefore = try JSONDecoder().decode(UnscentedKalmanFilter.PersistedState.self, from: beforeData)
+        #expect(stateBefore.learnedR > 25.0)
+
+        // Sensor change arrives before warm-up completes.
+        BaseFetchGlucoseManager.notifySensorChange()
+
+        // First two post-warmup readings (< 4): must not consume the pending reset.
+        let earlyDates = [t0.addingTimeInterval(210 * 60), t0.addingTimeInterval(215 * 60)]
+        await createGlucoseSequence(values: [110, 112], dates: earlyDates, isManual: false)
+        await fetchGlucoseManager.applyGlucoseSmoothing(context: testContext)
+        #expect(UserDefaults.standard.bool(forKey: pendingKey))
+
+        // App restarts before the first 4-reading window completes.
+        BaseFetchGlucoseManager.simulateProcessRestartForTesting()
+
+        let laterDates = [t0.addingTimeInterval(220 * 60), t0.addingTimeInterval(225 * 60)]
+        await createGlucoseSequence(values: [111, 113], dates: laterDates, isManual: false)
+        await fetchGlucoseManager.applyGlucoseSmoothing(context: testContext)
+
+        let afterData = try #require(UserDefaults.standard.data(forKey: stateKey))
+        let stateAfter = try JSONDecoder().decode(UnscentedKalmanFilter.PersistedState.self, from: afterData)
+        #expect(stateAfter.sensorSessionId == stateBefore.sensorSessionId + 1)
+        #expect(stateAfter.learnedR < stateBefore.learnedR)
+        #expect(UserDefaults.standard.object(forKey: pendingKey) == nil)
+    }
+
     // MARK: - Helpers
 
     private func createGlucose(glucose: Int16, smoothed: Decimal?, isManual: Bool, date: Date) async {

@@ -513,6 +513,7 @@ extension BaseFetchGlucoseManager {
     /// `smootherLock` and saved under `ukfStateKey` so it survives a restart.
     private static let smootherLock = NSLock()
     private static let ukfStateKey = "adaptiveSmoothing.ukfPersistedState"
+    private static let ukfPendingResetKey = "adaptiveSmoothing.ukfPendingSensorChange"
     /// Set from the CGM sensor-start path; the next pass resets learning, as AAPS does on SENSOR_CHANGE.
     private static var pendingSensorChange = false
     private static var didRestoreUkfState = false
@@ -520,8 +521,9 @@ extension BaseFetchGlucoseManager {
 
     private static func makeSharedSmoother() -> UnscentedKalmanFilter {
         UnscentedKalmanFilter(sensorChangedSinceLastCall: {
-            let changed = pendingSensorChange
+            let changed = pendingSensorChange || UserDefaults.standard.bool(forKey: ukfPendingResetKey)
             pendingSensorChange = false
+            UserDefaults.standard.removeObject(forKey: ukfPendingResetKey)
             return changed
         })
     }
@@ -529,6 +531,7 @@ extension BaseFetchGlucoseManager {
     static func notifySensorChange() {
         smootherLock.lock()
         pendingSensorChange = true
+        UserDefaults.standard.set(true, forKey: ukfPendingResetKey)
         smootherLock.unlock()
     }
 
@@ -539,6 +542,16 @@ extension BaseFetchGlucoseManager {
         pendingSensorChange = false
         didRestoreUkfState = true
         UserDefaults.standard.removeObject(forKey: ukfStateKey)
+        UserDefaults.standard.removeObject(forKey: ukfPendingResetKey)
+        smootherLock.unlock()
+    }
+
+    /// Rebuilds the in-memory smoother from persisted `UserDefaults` state only, simulating a process relaunch in tests.
+    static func simulateProcessRestartForTesting() {
+        smootherLock.lock()
+        sharedSmoother = makeSharedSmoother()
+        pendingSensorChange = false
+        didRestoreUkfState = false
         smootherLock.unlock()
     }
 
