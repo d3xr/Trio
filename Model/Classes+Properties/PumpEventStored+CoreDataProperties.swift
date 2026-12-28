@@ -10,6 +10,7 @@ public extension PumpEventStored {
     @NSManaged var id: String?
     @NSManaged var insulinType: String?
     @NSManaged var isMutable: Bool
+    @NSManaged var isExternalUploadSuppressed: Bool
     @NSManaged var isUploadedToNS: Bool
     @NSManaged var isUploadedToHealth: Bool
     @NSManaged var isUploadedToTidepool: Bool

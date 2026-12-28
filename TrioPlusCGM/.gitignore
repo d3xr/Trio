@@ -1,0 +1,5 @@
+.build/
+.swiftpm/
+Package.resolved
+/Vendor/GS1Native/
+/Vendor/tmp*/

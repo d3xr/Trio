@@ -5,6 +5,7 @@ import UIKit
 
 struct LoopView: View {
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     fileprivate enum Config {
         static let lag: TimeInterval = 30
@@ -173,7 +174,9 @@ struct LoopView: View {
                         .stroke(style: StrokeStyle(lineWidth: ringLineWidth, lineCap: .round))
                 }
                 if isLooping {
-                    ProgressView()
+                    if scenePhase == .active {
+                        ProgressView()
+                    }
                 } else if let centerSymbol {
                     Image(systemName: centerSymbol)
                         .font(.system(size: ringDiameter * 0.6, weight: .bold))

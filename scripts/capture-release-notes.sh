@@ -25,6 +25,7 @@ warn() {
 # Always start from a clean slate so a stale file from a previous version cannot
 # survive into this build.
 rm -f "${OUTPUT}"
+if [ "${SKIP_RELEASE_NOTES:-0}" = "1" ]; then exit 0; fi
 
 if [ ! -d "${RESOURCE_DIR}" ]; then
   warn "resource directory not found, skipping"

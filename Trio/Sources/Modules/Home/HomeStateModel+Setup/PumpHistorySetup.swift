@@ -54,7 +54,7 @@ extension Home.StateModel {
         }
     }
 
-    @MainActor private func updateLastBolusFromController() {
+    @MainActor func updateLastBolusFromController() {
         lastPumpBolus = lastBolusController.fetchedObjects?.first
     }
 }

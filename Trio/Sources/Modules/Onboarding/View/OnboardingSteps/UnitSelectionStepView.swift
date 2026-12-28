@@ -31,12 +31,8 @@ struct UnitSelectionStepView: View {
                     }
                 }
                 .onChange(of: state.pumpOptionForOnboardingUnits, { _, newValue in
-                    state.remapTherapyItemsForChangedPumpModel()
                     // Only pumps that report a reservoir rewind can act on this setting
                     state.rewindResetsAutosens = newValue.reportsRewindEvents
-                })
-                .onChange(of: state.units, { _, _ in
-                    state.remapTherapyItemsForChangedUnits()
                 })
             }
             .padding()

@@ -96,6 +96,12 @@ jobs:
       # Fingerprint dependency state (independent of app source) for the cache
       # key, so the restore hits on nearly every PR — app code churns, pins
       # rarely do.
+      - name: Verify sensor and pump inputs before resolving packages
+        run: |
+          python3 -IB TrioPlusCGM/scripts/check_host_boundaries.py --build-files-only
+          ./TrioPlusCGM/scripts/fetch-gs1native.sh
+          ./scripts/verify-trio-plus.sh
+
       - name: Capture submodule state for cache key
         run: git submodule status --recursive | awk '{print $1, $2}' > .submodule-status
 
@@ -172,7 +178,7 @@ jobs:
             COMPILER_INDEX_STORE_ENABLE=NO \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGN_STYLE=Manual \
-            DEVELOPMENT_TEAM="" \
+            DEVELOPER_TEAM=LOCALCHECK \
             PROVISIONING_PROFILE_SPECIFIER="" \
             | tee xcodebuild-build.log || _rc=$?
           echo "Build for testing|$(( $(date +%s) - _start ))" >> "$GITHUB_WORKSPACE/.timings"

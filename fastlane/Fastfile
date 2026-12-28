@@ -24,7 +24,7 @@ DEVICE_ID = ENV["DEVICE_ID"]
 ENV["FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT"] = "120"
 
 
-# Define method to parse xcconfig file, and replace $(DEVELOPMENT_TEAM) with ENV["TEAMID"]
+# Define method to parse xcconfig file, and replace $(DEVELOPER_TEAM) with ENV["TEAMID"]
 def parse_xcconfig_file(path)
   xcconfig = {}
   File.open(path).each_line do |line|
@@ -33,8 +33,8 @@ def parse_xcconfig_file(path)
     parts = line.split('=')
     next if parts.length < 2  # Skip lines without '='
     key, value = parts.map(&:strip)
-    # Replace $(DEVELOPMENT_TEAM) with ENV["TEAMID"]
-    value = value.gsub('$(DEVELOPMENT_TEAM)', TEAMID)
+    # Replace $(DEVELOPER_TEAM) with ENV["TEAMID"]
+    value = value.gsub('$(DEVELOPER_TEAM)', TEAMID)
     xcconfig[key] = value
       end
       xcconfig
@@ -46,7 +46,7 @@ xcconfig_path = "#{GITHUB_WORKSPACE}/Config.xcconfig"
 # Load the variables from config.xcconfig
 xcconfig = parse_xcconfig_file(xcconfig_path)
 
-# Access BUNDLE_IDENTIFIER from the xcconfig file after replacing $(DEVELOPMENT_TEAM) with ENV["TEAMID"]
+# Access BUNDLE_IDENTIFIER from the xcconfig file after replacing $(DEVELOPER_TEAM) with ENV["TEAMID"]
 ENV["BUNDLE_ID"] = xcconfig["BUNDLE_IDENTIFIER"]
 
 # Plain-text excerpt of the newest release notes that scripts/capture-release-notes.sh bundled
@@ -236,10 +236,6 @@ platform :ios do
       buildlog_path: 'buildlog'
     )
 
-    copy_artifacts(
-      target_path: "artifacts",
-      artifacts: ["*.mobileprovision", "*.ipa", "*.dSYM.zip"]
-    )
   end
 
   desc "Push to TestFlight"
@@ -339,7 +335,7 @@ platform :ios do
     match(
       type: "appstore",
       force: false,
-      verbose: true,
+      verbose: false,
       git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"),
       app_identifier: [
         "#{BUNDLE_ID}",
@@ -367,82 +363,15 @@ platform :ios do
     end
 
     find_bundle_id("#{BUNDLE_ID}")
+    if ENV["MATCH_STORE_EMPTY"] == "true"
+      UI.message("Empty private signing store. Create certificates before the first upload.")
+      next
+    end
 
     match(
       type: "appstore",
       git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}"),
       app_identifier: [],
     )
-  end
-
-  desc "Nuke Certs"
-  lane :nuke_certs do
-    setup_ci if ENV['CI']
-    ENV["MATCH_READONLY"] = false.to_s
-    
-    app_store_connect_api_key(
-      key_id: "#{FASTLANE_KEY_ID}",
-      issuer_id: "#{FASTLANE_ISSUER_ID}",
-      key_content: "#{FASTLANE_KEY}"
-    )
-    
-    match_nuke(
-      type: "appstore",
-      team_id: "#{TEAMID}",
-      skip_confirmation: true,
-      git_basic_authorization: Base64.strict_encode64("#{GITHUB_REPOSITORY_OWNER}:#{GH_PAT}")
-    )
-  end
-
-  desc "Check Certificates and Trigger Workflow for Expired or Missing Certificates"
-  lane :check_and_renew_certificates do
-    setup_ci if ENV['CI']
-    ENV["MATCH_READONLY"] = false.to_s
-  
-    # Authenticate using App Store Connect API Key
-    api_key = app_store_connect_api_key(
-      key_id: ENV["FASTLANE_KEY_ID"],
-      issuer_id: ENV["FASTLANE_ISSUER_ID"],
-      key_content: ENV["FASTLANE_KEY"] # Ensure valid key content
-    )
-  
-    # Initialize flag to track if renewal of certificates is needed
-    new_certificate_needed = false
-  
-    # Fetch all certificates
-    certificates = Spaceship::ConnectAPI::Certificate.all
-  
-    # Filter for Distribution Certificates
-    distribution_certs = certificates.select { |cert| cert.certificate_type == "DISTRIBUTION" }
-  
-    # Handle case where no distribution certificates are found
-    if distribution_certs.empty?
-      puts "No Distribution certificates found! Triggering action to create certificate."
-      new_certificate_needed = true
-    else
-      # Check for expiration
-      distribution_certs.each do |cert|
-        expiration_date = Time.parse(cert.expiration_date)
-  
-        puts "Current Distribution Certificate: #{cert.id}, Expiration date: #{expiration_date}"
-  
-        if expiration_date < Time.now
-          puts "Distribution Certificate #{cert.id} is expired! Triggering action to renew certificate."
-          new_certificate_needed = true
-        else
-          puts "Distribution certificate #{cert.id} is valid. No action required."
-        end
-      end
-    end
-  
-    # Write result to new_certificate_needed.txt
-    file_path = File.expand_path('new_certificate_needed.txt')
-    File.write(file_path, new_certificate_needed ? 'true' : 'false')  
-  
-    # Log the absolute path and contents of the new_certificate_needed.txt file
-    puts ""
-    puts "Absolute path of new_certificate_needed.txt: #{file_path}"
-    new_certificate_needed_content = File.read(file_path)
-    puts "Certificate creation or renewal needed: #{new_certificate_needed_content}"
   end
 end

@@ -1,3 +1,6 @@
+#if canImport(WalnutLoopKitAdapter)
+import WalnutLoopKitAdapter
+#endif
 import AVFAudio
 import Combine
 import CoreData
@@ -47,9 +50,12 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
     }
 
     private let makeContext: () -> NSManagedObjectContext
+    private let suppressExternalUploads: () -> Bool
 
-    init(resolver: Resolver, contextProvider: (() -> NSManagedObjectContext)? = nil) {
+    init(resolver: Resolver, contextProvider: (() -> NSManagedObjectContext)? = nil,
+         suppressExternalUploads: (() -> Bool)? = nil) {
         makeContext = contextProvider ?? { CoreDataStack.shared.newTaskContext() }
+        self.suppressExternalUploads = { false }
         injectServices(resolver)
     }
 
@@ -70,6 +76,7 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
         let context = makeContext()
         context.name = "backfillGlucose"
         let clamped = clampToMinimum(dropFutureGlucose(glucose))
+        let suppressExternalUploads = self.suppressExternalUploads()
 
         try await context.perform {
             // remove already deleted glucose values
@@ -94,7 +101,11 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
 
             do {
                 // Store glucose values in Core Data
-                try self.storeGlucoseInCoreData(filteredGlucose, context: context)
+                try self.storeGlucoseInCoreData(
+                    filteredGlucose,
+                    context: context,
+                    suppressExternalUploads: suppressExternalUploads
+                )
             } catch {
                 throw CoreDataError.creationError(
                     function: #function,
@@ -108,20 +119,35 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
         let context = makeContext()
         context.name = "storeGlucose"
         let clamped = clampToMinimum(dropFutureGlucose(glucose))
+        let suppressExternalUploads = self.suppressExternalUploads()
 
         try await context.perform {
-            // Get new glucose values that don't exist yet
-            let newGlucose = self.filterGlucoseValues(
-                clamped,
+            // A manual calibration and a sensor reading may share a timestamp.
+            // Deduplicate each against its own kind, including mixed replays.
+            let sensor = self.filterGlucoseValues(
+                clamped.filter { $0.mbg == nil },
                 fetchRequest: GlucoseStored.fetchRequest(),
                 timeBuffer: 1,
+                predicate: .cgmGlucose,
                 context: context
             )
+            let manual = self.filterGlucoseValues(
+                clamped.filter { $0.mbg != nil },
+                fetchRequest: GlucoseStored.fetchRequest(),
+                timeBuffer: 1,
+                predicate: NSPredicate(format: "isManual == YES"),
+                context: context
+            )
+            let newGlucose = sensor + manual
             guard !newGlucose.isEmpty else { return }
 
             do {
                 // Store glucose values in Core Data
-                try self.storeGlucoseInCoreData(newGlucose, context: context)
+                try self.storeGlucoseInCoreData(
+                    newGlucose,
+                    context: context,
+                    suppressExternalUploads: suppressExternalUploads
+                )
             } catch {
                 throw CoreDataError.creationError(
                     function: #function,
@@ -212,18 +238,26 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
         }
     }
 
-    private func storeGlucoseInCoreData(_ glucose: [BloodGlucose], context: NSManagedObjectContext) throws {
+    private func storeGlucoseInCoreData(
+        _ glucose: [BloodGlucose],
+        context: NSManagedObjectContext,
+        suppressExternalUploads: Bool
+    ) throws {
         if glucose.count > 1 {
-            try storeGlucoseBatch(glucose, context: context)
+            try storeGlucoseBatch(glucose, context: context, suppressExternalUploads: suppressExternalUploads)
         } else {
-            try storeGlucoseRegular(glucose, context: context)
+            try storeGlucoseRegular(glucose, context: context, suppressExternalUploads: suppressExternalUploads)
         }
     }
 
-    private func storeGlucoseRegular(_ glucose: [BloodGlucose], context: NSManagedObjectContext) throws {
+    private func storeGlucoseRegular(
+        _ glucose: [BloodGlucose],
+        context: NSManagedObjectContext,
+        suppressExternalUploads: Bool
+    ) throws {
         for entry in glucose {
             let glucoseEntry = GlucoseStored(context: context)
-            configureGlucoseEntry(glucoseEntry, with: entry)
+            configureGlucoseEntry(glucoseEntry, with: entry, suppressExternalUploads: suppressExternalUploads)
         }
 
         guard context.hasChanges else { return }
@@ -231,7 +265,11 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
         updateSubject.send()
     }
 
-    private func storeGlucoseBatch(_ glucose: [BloodGlucose], context: NSManagedObjectContext) throws {
+    private func storeGlucoseBatch(
+        _ glucose: [BloodGlucose],
+        context: NSManagedObjectContext,
+        suppressExternalUploads: Bool
+    ) throws {
         var remainingGlucose = glucose
         let batchInsert = NSBatchInsertRequest(
             entity: GlucoseStored.entity(),
@@ -242,7 +280,7 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
                     return true
                 }
                 let entry = remainingGlucose.removeFirst()
-                self.configureGlucoseEntry(glucoseEntry, with: entry)
+                self.configureGlucoseEntry(glucoseEntry, with: entry, suppressExternalUploads: suppressExternalUploads)
                 return false
             }
         )
@@ -250,15 +288,16 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
         updateSubject.send()
     }
 
-    private func configureGlucoseEntry(_ entry: GlucoseStored, with glucose: BloodGlucose) {
+    private func configureGlucoseEntry(_ entry: GlucoseStored, with glucose: BloodGlucose,
+                                       suppressExternalUploads: Bool) {
         entry.id = UUID()
-        entry.glucose = Int16(glucose.glucose ?? 0)
+        entry.glucose = Int16(clamping: glucose.glucose ?? glucose.mbg ?? 0)
         entry.date = glucose.dateString
         entry.direction = glucose.direction?.rawValue
         entry.isManual = glucose.mbg != nil
-        entry.isUploadedToNS = false
-        entry.isUploadedToHealth = false
-        entry.isUploadedToTidepool = false
+        entry.isUploadedToNS = suppressExternalUploads
+        entry.isUploadedToHealth = suppressExternalUploads
+        entry.isUploadedToTidepool = suppressExternalUploads
     }
 
     private func storeCGMState(_ glucose: [BloodGlucose]) {
@@ -330,6 +369,7 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
     func addManualGlucose(glucose: Int) {
         let context = makeContext()
         context.name = "addManualGlucose"
+        let suppressExternalUploads = self.suppressExternalUploads()
 
         context.perform {
             let newItem = GlucoseStored(context: context)
@@ -337,9 +377,9 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
             newItem.date = Date()
             newItem.glucose = Int16(glucose)
             newItem.isManual = true
-            newItem.isUploadedToNS = false
-            newItem.isUploadedToHealth = false
-            newItem.isUploadedToTidepool = false
+            newItem.isUploadedToNS = suppressExternalUploads
+            newItem.isUploadedToHealth = suppressExternalUploads
+            newItem.isUploadedToTidepool = suppressExternalUploads
 
             do {
                 guard context.hasChanges else { return }

@@ -20,7 +20,10 @@ import UIKit
         "G7SensorKit.G7CGMManager": "G7CGMManager",
         "AccuChekKit.AccuChekCgmManager": "AccuChek",
         "EversenseKit.EversenseCGMManager": "EversenseKit",
-        "SyaiKit.SyaiCGMManager": "SyaiCGMManager"
+        "SyaiKit.SyaiCGMManager": "SyaiCGMManager",
+        String(reflecting: TrioPlusOttaiCGMManager.self): "TrioPlusOttaiCGM",
+        String(reflecting: TrioPlusGS1CGMManager.self): "TrioPlusGS1CGM",
+        String(reflecting: TrioPlusAidexCGMManager.self): "TrioPlusAidexCGM"
     ]
 
     // MARK: - Integrity
@@ -41,6 +44,7 @@ import UIKit
             "MedtrumPumpManager": "Medtrum",
             "DanaKitPumpManager": "Dana",
             "TandemPumpManager": "TandemPumpManager",
+            "WalnutPumpManager": ["org", "d3xr", "walnut.native.v1"].joined(separator: "."),
             "MockPumpManager": "MockPumpManager"
         ]
         for entry in DeviceCatalog.pumps {
@@ -102,11 +106,13 @@ import UIKit
 
     // MARK: - Picker presentation
 
-    @Test("The 'none' CGM is in the catalog but never offered in the picker") func testNoneIsNotSelectable() {
+    @Test("The picker offers every catalogued CGM except 'none'") func testAllSourcesAreSelectableExceptNone() {
         #expect(DeviceCatalog.cgms.contains { $0.cgmType == .none }, "listOfCGM needs a .none entry")
 
         let offered = DeviceCatalog.sections(for: DeviceCatalog.cgms).flatMap(\.entries)
-        #expect(!offered.contains { $0.cgmType == .none }, ".none must never render as a picker row")
+        #expect(offered.map(\.id).sorted() == DeviceCatalog.cgms.filter { $0.cgmType != .none }.map(\.id).sorted())
+        #expect(Set(offered.filter { $0.manufacturer == .trioPlusCGM }.map(\.id)) ==
+            ["TrioPlusOttaiCGM", "TrioPlusGS1CGM", "TrioPlusAidexCGM"])
     }
 
     @Test("Simulator sections sort last") func testSimulatorSortsLast() {
@@ -275,6 +281,7 @@ import UIKit
             "Dana": BasalRateCapability(minimum: 0.01, maximum: 3, step: 0.01),
             "Medtrum Nano": BasalRateCapability(minimum: 0.05, maximum: 30, step: 0.05),
             // Mobi declares 0 plus 0.1-15.0; 0 is dropped, so the picker starts at 0.1.
+            "Walnut": BasalRateCapability(minimum: 0.025, maximum: 30, step: 0.025),
             "Tandem Mobi": BasalRateCapability(minimum: 0.1, maximum: 15, step: 0.01)
         ]
         for (name, capability) in expected {
@@ -292,6 +299,7 @@ import UIKit
             "Dana": DanaKitPumpManager.onboardingSupportedBasalRates,
             "Medtrum Nano": MedtrumPumpManager.onboardingSupportedBasalRates,
             // Tandem's grid declares 0 alongside 0.1-15.0; the picker drops it, so check what it keeps.
+            "Walnut": WalnutPumpManager.onboardingSupportedBasalRates.filter { $0 > 0 },
             "Tandem Mobi": TandemPumpManager.onboardingSupportedBasalRates.filter { $0 > 0 }
         ]
         for (name, grid) in grids {
@@ -302,6 +310,9 @@ import UIKit
     @Test("An upgrading user's paired pump is preselected") func testUpgradePreselection() {
         #expect(DeviceCatalog.onboardingPump(forPersistedIdentifier: "Minimed500").name == "MiniMed")
         #expect(DeviceCatalog.onboardingPump(forPersistedIdentifier: "Dana").name == "Dana")
+        for id in [["org", "d3xr", "walnut.native.v1"].joined(separator: "."), ["org", "d3xr", "apex.native.v1"].joined(separator: ".")] {
+            #expect(DeviceCatalog.onboardingPump(forPersistedIdentifier: id).name == "Walnut")
+        }
         // Legacy identifiers from the retired OmniKit / OmniBLE managers.
         #expect(DeviceCatalog.onboardingPump(forPersistedIdentifier: "Omnipod-DASH").name == "Omnipod")
         // The simulator is catalogued but never offered in onboarding, so it must fall back rather than
@@ -318,6 +329,7 @@ import UIKit
             "MiniMed": true,
             "Dana": true,
             "Medtrum Nano": false,
+            "Walnut": true,
             "Tandem Mobi": true
         ]
         for (name, reports) in expected {

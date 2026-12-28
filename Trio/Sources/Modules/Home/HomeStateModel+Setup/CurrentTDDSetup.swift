@@ -17,7 +17,7 @@ extension Home.StateModel {
         }
     }
 
-    @MainActor private func updateTDDFromController() {
+    @MainActor func updateTDDFromController() {
         guard let objects = tddController.fetchedObjects else { return }
         fetchedTDDs = objects.map { TDD(totalDailyDose: $0.total?.decimalValue, timestamp: $0.date) }
     }

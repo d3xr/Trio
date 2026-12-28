@@ -11,8 +11,12 @@ struct LoopStatusView: View {
     @State var isHelpSheetPresented: Bool = false
     @State var helpSheetDetent = PresentationDetent.fraction(0.9)
 
-    @State private var statusTitle: String = ""
-    @State private var lastDetermination: OrefDetermination?
+    private var displayedDetermination: OrefDetermination? {
+        if state.dosingMode.automation == .off {
+            return state.enactedAndNonEnactedDeterminations.first
+        }
+        return state.determinationsFromPersistence.first
+    }
 
     var body: some View {
         ScrollView {
@@ -35,7 +39,7 @@ struct LoopStatusView: View {
                             .bold()
 
                         // only meaningful next to an actual determination
-                        if state.determinationsFromPersistence.first != nil, let enactmentSummary {
+                        if displayedDetermination != nil, let enactmentSummary {
                             Text(enactmentSummary)
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
@@ -64,7 +68,7 @@ struct LoopStatusView: View {
                     }.foregroundColor(.loopRed)
                 }
 
-                if let determination = state.determinationsFromPersistence.first {
+                if let determination = displayedDetermination {
                     Text("Latest Raw Algorithm Output")
                         .bold()
                         .padding(.top)
@@ -118,21 +122,9 @@ struct LoopStatusView: View {
                         .preference(key: ContentSizeKey.self, value: geo.size)
                 }
             }
-            .onAppear {
-                setStatusTitle()
-            }
-            // the title is time-relative and the loop can finish while the sheet is open
-            .onChange(of: state.timerDate) { _, _ in setStatusTitle() }
-            .onChange(of: state.determinationsFromPersistence.first?.deliverAt) { _, _ in
-                lastDetermination = state.determinationsFromPersistence.first
-                setStatusTitle()
-            }
             .sheet(isPresented: $isHelpSheetPresented) {
                 LoopStatusHelpView(state: state, helpSheetDetent: $helpSheetDetent, isHelpSheetPresented: $isHelpSheetPresented)
             }
-        }
-        .onAppear {
-            lastDetermination = state.determinationsFromPersistence.first
         }
         .presentationDetents([
             sheetContentHeight > 0 ? .height(sheetContentHeight) : .fraction(0.9),
@@ -140,7 +132,9 @@ struct LoopStatusView: View {
         ])
         .presentationDragIndicator(.visible)
         .onPreferenceChange(ContentSizeKey.self) { newSize in
-            sheetContentHeight = newSize.height
+            if abs(newSize.height - sheetContentHeight) > 0.5 {
+                sheetContentHeight = newSize.height
+            }
         }
         .background(appState.trioBackgroundColor(for: colorScheme))
         .scrollContentBackground(.hidden)
@@ -152,6 +146,7 @@ struct LoopStatusView: View {
         case .closed:
             return nil
         case .open:
+            guard displayedDetermination?.enacted == false else { return nil }
             return String(localized: "Trio worked this out but did not send anything to your pump.")
         case .lowGlucoseSuspend:
             return String(localized: "Trio may only lower your basal. It will not correct a high.")
@@ -195,11 +190,15 @@ struct LoopStatusView: View {
     }
 
     /// Open loop calculates a determination but never sends it, so it was determined, not enacted.
-    private func title(forDeliverAt deliverAt: Date) -> String {
+    private var statusTitle: String {
         let isOpenLoop = state.dosingMode.automation == .off
+        guard let deliverAt = displayedDetermination?.deliverAt else {
+            return isOpenLoop ? String(localized: "No recent determination.") : String(localized: "Not looping.")
+        }
 
-        guard deliverAt >= Date().addingTimeInterval(-5 * 60) else {
-            let roundedMinutes = Int((abs(deliverAt.timeIntervalSinceNow) / 60).rounded())
+        let now = max(state.timerDate, Date())
+        guard deliverAt >= now.addingTimeInterval(-5 * 60) else {
+            let roundedMinutes = Int((now.timeIntervalSince(deliverAt) / 60).rounded())
             return isOpenLoop
                 ? String(localized: "Trio has not run in \(roundedMinutes) minutes.")
                 : String(localized: "Trio has not looped in \(roundedMinutes) minutes.")
@@ -209,19 +208,6 @@ struct LoopStatusView: View {
         return isOpenLoop
             ? String(localized: "Determined at \(time)")
             : String(localized: "Enacted at \(time)")
-    }
-
-    private func setStatusTitle() {
-        let determination = state.determinationsFromPersistence.first ?? lastDetermination
-
-        guard let deliverAt = determination?.deliverAt else {
-            statusTitle = state.dosingMode.automation == .off
-                ? String(localized: "No recent determination.")
-                : String(localized: "Not looping.")
-            return
-        }
-
-        statusTitle = title(forDeliverAt: deliverAt)
     }
 
     // TODO: Consolidate all mmol parsing methods (in TagCloudView, NightscoutManager and HomeRootView) to one central func

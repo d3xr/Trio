@@ -50,6 +50,8 @@ enum DeviceManufacturer: CaseIterable {
     case sooil
     case syai
     case tandem
+    case walnut
+    case trioPlusCGM
     case otherSources
     case simulator
 
@@ -66,6 +68,8 @@ enum DeviceManufacturer: CaseIterable {
         case .sooil: return "SOOIL"
         case .syai: return "Syai"
         case .tandem: return "Tandem"
+        case .walnut: return WalnutPumpManager.localizedTitle
+        case .trioPlusCGM: return String(localized: "Trio++ CGM (experimental)", comment: "Device picker section for Trio++ CGM sources")
         case .otherSources: return String(localized: "Other Sources", comment: "Device picker section for data relays")
         case .simulator: return String(localized: "Simulator", comment: "Device picker section for simulated devices")
         }
@@ -98,6 +102,7 @@ enum DeviceIcon: Hashable {
 
     /// Asset in Trio's own catalog.
     case trio(asset: String)
+    case system(symbol: String)
 
     /// No artwork available; the row falls back to its category glyph.
     case none
@@ -110,6 +115,8 @@ enum DeviceIcon: Hashable {
         case let .uiBundle(identifier, asset):
             guard let bundle = Bundle(identifier: identifier) else { return nil }
             return UIImage(named: asset, in: bundle, compatibleWith: nil)
+        case let .system(symbol):
+            return UIImage(systemName: symbol)
         case let .trio(asset):
             return UIImage(named: asset)
         case .none:
@@ -403,6 +410,29 @@ extension DeviceCatalog {
             icon: .uiBundle(identifier: "org.loopkit.SyaiKitUI", asset: "sensor")
         ),
 
+        // Trio++ CGM
+        CGMCatalogEntry(
+            .managed(TrioPlusOttaiCGMManager.self, id: TrioPlusOttaiCGMManager.pluginIdentifierValue),
+            manufacturer: .trioPlusCGM,
+            name: "Ottai",
+            supportedModels: ["Global M8", "CN"],
+            icon: .system(symbol: "sensor.tag.radiowaves.forward")
+        ),
+        CGMCatalogEntry(
+            .managed(TrioPlusGS1CGMManager.self, id: TrioPlusGS1CGMManager.pluginIdentifierValue),
+            manufacturer: .trioPlusCGM,
+            name: "Sibionics GS1",
+            supportedModels: ["CN AA55/V115G"],
+            icon: .system(symbol: "sensor.tag.radiowaves.forward")
+        ),
+        CGMCatalogEntry(
+            .managed(TrioPlusAidexCGMManager.self, id: TrioPlusAidexCGMManager.pluginIdentifierValue),
+            manufacturer: .trioPlusCGM,
+            name: "AiDex",
+            supportedModels: ["AiDex X", "LinX", "LumiFlex"],
+            icon: .system(symbol: "sensor.tag.radiowaves.forward")
+        ),
+
         CGMCatalogEntry(.native(.nightscout), manufacturer: .otherSources, icon: .trio(asset: "owl")),
         CGMCatalogEntry(.native(.xdrip), manufacturer: .otherSources),
 
@@ -464,6 +494,17 @@ extension DeviceCatalog {
             name: "Tandem Mobi",
             icon: .managerBundle(asset: "tandem_mobi"),
             basalCapability: BasalRateCapability(supportedRates: TandemPumpManager.onboardingSupportedBasalRates),
+            reportsRewindEvents: true
+        ),
+        PumpCatalogEntry(
+            WalnutPumpManager.self,
+            id: WalnutPumpManager.pluginIdentifier,
+            manufacturer: .walnut,
+            name: WalnutPumpManager.localizedTitle,
+            supportedModels: [WalnutPumpManager.pumpModelTitle],
+            icon: .system(symbol: "wave.3.right.circle.fill"),
+            legacyIdentifierPrefixes: [WalnutPumpManager.legacyPluginIdentifier],
+            basalCapability: BasalRateCapability(supportedRates: WalnutPumpManager.onboardingSupportedBasalRates),
             reportsRewindEvents: true
         ),
         PumpCatalogEntry(

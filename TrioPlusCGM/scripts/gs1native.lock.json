@@ -1,0 +1,18 @@
+{
+  "commit": "be10b6a1719d5006fe05dd70487a89165ae44aa7",
+  "files": {
+    "GS1Native.xcframework/Info.plist": "f8329da5a1978d67657f4dd7c7b0d0053dfc50dd93a56e7aeb42e9fa990f4195",
+    "GS1Native.xcframework/ios-arm64-simulator/GS1Native.framework/GS1Native": "825ed99a4465915204e01c376516f14f1c370a4e21328d91ce6a2843e393807e",
+    "GS1Native.xcframework/ios-arm64-simulator/GS1Native.framework/Headers/GS1Native.h": "245f12357f496751882e7e1f1977d840489d9cd04b66cf9efb231464def98899",
+    "GS1Native.xcframework/ios-arm64-simulator/GS1Native.framework/Info.plist": "28e61dea46837db32fe89d3e1742b439e7dcc46db9fc06816162ed6173c34ebe",
+    "GS1Native.xcframework/ios-arm64-simulator/GS1Native.framework/Modules/module.modulemap": "1d232a10c2ba63fc36c230a03b7db37f8ba1d8f693b43c52a4e62e299033724b",
+    "GS1Native.xcframework/ios-arm64/GS1Native.framework/GS1Native": "621f83dc555b67a5b8454f7df2a9059ecb320c9f6be5ce45b7b880a572b69dfa",
+    "GS1Native.xcframework/ios-arm64/GS1Native.framework/Headers/GS1Native.h": "245f12357f496751882e7e1f1977d840489d9cd04b66cf9efb231464def98899",
+    "GS1Native.xcframework/ios-arm64/GS1Native.framework/Info.plist": "ff36972bf1e4121604c40bda95b7f941137d27549cab92dae825b0c1a6adabad",
+    "GS1Native.xcframework/ios-arm64/GS1Native.framework/Modules/module.modulemap": "1d232a10c2ba63fc36c230a03b7db37f8ba1d8f693b43c52a4e62e299033724b",
+    "LICENSE.txt": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "NOTICE.md": "9a31098d3d49cf8238d2f1e2b657658de03941d576c29ae924fb6ffa6697404f"
+  },
+  "path": "Vendor/GS1Native",
+  "source": "https://github.com/d3xr/xdrip-plus"
+}

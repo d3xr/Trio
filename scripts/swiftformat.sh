@@ -1,7 +1,7 @@
 #! /bin/sh
 
-if [ "$CI" = "true" ]; then
-	echo "CI detected - skipping SwiftFormat."
+if [ "$CI" = "true" ] || [ "$TRIO_RUN_SWIFTFORMAT" != "1" ]; then
+	echo "Set TRIO_RUN_SWIFTFORMAT=1 outside CI to reformat the host."
 	exit 0
 fi
 
@@ -123,5 +123,7 @@ trailingClosures \
 --exclude EversenseKit \
 --exclude SyaiKit \
 --exclude G6SensorKit \
+--exclude Vendor \
+--exclude TrioPlusCGM \
 --exclude TandemKit
       

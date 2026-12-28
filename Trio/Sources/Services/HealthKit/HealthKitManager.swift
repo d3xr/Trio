@@ -46,6 +46,22 @@ public enum AppleHealthConfig {
     static let TrioInsulinType = "Trio Insulin Type"
 }
 
+// Keep fetch, version reservation, save and receipt in one ordered pipeline.
+// A late callback must not reissue an older value under a higher HealthKit version.
+private actor InsulinUploadQueue {
+    private var tail: Task<Void, Never>?
+
+    func run(_ operation: @escaping @Sendable () async -> Void) async {
+        let previous = tail
+        let next = Task {
+            await previous?.value
+            await operation()
+        }
+        tail = next
+        await next.value
+    }
+}
+
 final class BaseHealthKitManager: HealthKitManager, Injectable {
     @Injected() private var glucoseStorage: GlucoseStorage!
     @Injected() private var healthKitStore: HKHealthStore!
@@ -55,7 +71,12 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
     @Injected() private var pumpHistoryStorage: PumpHistoryStorage!
     @Injected() private var deviceDataManager: DeviceDataManager!
 
-    let viewContext = CoreDataStack.shared.persistentContainer.viewContext
+    let coreDataStack: CoreDataStack
+    let viewContext: NSManagedObjectContext
+
+    /// Per-event monotonic reservations of `HKMetadataKeySyncVersion`; replaced by
+    /// host tests with a suite-backed store, otherwise persisted in UserDefaults.
+    var syncVersionStore = HealthSyncVersionStore()
 
     // MARK: - Upload triggers
 
@@ -119,7 +140,10 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
         HKHealthStore.isHealthDataAvailable()
     }
 
-    init(resolver: Resolver) {
+    init(resolver: Resolver, coreDataStack: CoreDataStack = .shared) {
+        self.coreDataStack = coreDataStack
+        viewContext = coreDataStack.persistentContainer.viewContext
+
         injectServices(resolver)
 
         registerUploadControllers()
@@ -244,7 +268,7 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
     }
 
     private func updateGlucoseAsUploaded(_ glucose: [BloodGlucose]) async {
-        let context = CoreDataStack.shared.newTaskContext()
+        let context = coreDataStack.newTaskContext()
         context.name = "updateGlucoseAsUploaded"
         await context.perform {
             let ids = glucose.map(\.id) as NSArray
@@ -362,7 +386,7 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
     }
 
     private func updateCarbsAsUploaded(_ carbs: [CarbsEntry]) async {
-        let context = CoreDataStack.shared.newTaskContext()
+        let context = coreDataStack.newTaskContext()
         context.name = "updateCarbsAsUploaded"
         await context.perform {
             let ids = carbs.map(\.id) as NSArray
@@ -385,91 +409,70 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
 
     // Insulin Upload
 
+    private let insulinUploads = InsulinUploadQueue()
+
     func uploadInsulin() async {
-        do {
-            let events = try await pumpHistoryStorage.getPumpHistoryNotYetUploadedToHealth()
-            await uploadInsulin(events)
-        } catch {
-            warning(.healthKit, "Fetching insulin for Apple Health upload failed", error: error)
+        await insulinUploads.run { [self] in
+            do {
+                let events = try await pumpHistoryStorage.getPumpHistoryNotYetUploadedToHealth()
+                await performInsulinUpload(events)
+            } catch {
+                warning(.healthKit, "Fetching insulin for Apple Health upload failed", error: error)
+            }
         }
     }
 
     func uploadInsulin(_ insulinEvents: [PumpHistoryEvent]) async {
+        await insulinUploads.run { [self] in await performInsulinUpload(insulinEvents) }
+    }
+
+    private func performInsulinUpload(_ insulinEvents: [PumpHistoryEvent]) async {
         guard settingsManager.settings.useAppleHealth,
               let sampleType = AppleHealthConfig.healthInsulinObject,
               checkWriteToHealthPermissions(objectTypeToHealthStore: sampleType),
               insulinEvents.isNotEmpty else { return }
 
         do {
-            let context = CoreDataStack.shared.newTaskContext()
+            let context = coreDataStack.newTaskContext()
             context.name = "uploadInsulin"
-            let fetchedInsulinEntries = try await CoreDataStack.shared.fetchEntitiesAsync(
-                ofType: PumpEventStored.self,
-                onContext: context,
-                predicate: NSCompoundPredicate(andPredicateWithSubpredicates: [
-                    NSPredicate.pumpHistoryLast24h,
-                    NSPredicate(format: "tempBasal != nil")
-                ]),
-                key: "timestamp",
-                ascending: true,
-                batchSize: 50
-            )
-
             var insulinSamples: [HKQuantitySample] = []
+            var submitted: [PumpHistoryEvent] = []
 
             try await context.perform {
-                guard let existingTempBasalEntries = fetchedInsulinEntries as? [PumpEventStored] else {
-                    throw CoreDataError.fetchError(function: #function, file: #file)
+                let request = PumpEventStored.fetchRequest()
+                request.predicate = NSPredicate(format: "id IN %@", insulinEvents.map(\.id) as NSArray)
+                request.relationshipKeyPathsForPrefetching = ["tempBasal", "bolus"]
+                let pending = try context.fetch(request).compactMap { row -> PumpHistoryEvent? in
+                    row.isUploadedToHealth ? nil : row.insulinUploadEvent(for: .health)
                 }
-
-                for event in insulinEvents {
-                    switch event.type {
-                    case .bolus:
-                        // For bolus events, create a HealthKit sample directly
-                        if let sample = self.createSample(for: event, sampleType: sampleType) {
-                            insulinSamples.append(sample)
-                        }
-                    case .tempBasal:
-                        // For temp basal events, process them and adjust overlapping durations if necessary
-                        guard let duration = event.duration, let amount = event.amount else { continue }
-
-                        // pump-reported delivery wins; rate x duration is the fallback
-                        let value = event.deliveredUnits ?? (Decimal(duration) / 60.0) * amount
-                        let valueRounded = self.deviceDataManager?.pumpManager?
-                            .roundToSupportedBolusVolume(units: Double(value)) ?? Double(value)
-
-                        // Use binary search for efficient lookup of matching entry
-                        if let matchingIndex = self.binarySearch(entries: existingTempBasalEntries, timestamp: event.timestamp) {
-                            let predecessorIndex = matchingIndex - 1
-
-                            if predecessorIndex >= 0 {
-                                let predecessorEntry = existingTempBasalEntries[predecessorIndex]
-
-                                if let adjustedSample = self.processPredecessorEntry(
-                                    predecessorEntry,
-                                    nextEventTimestamp: event.timestamp,
-                                    sampleType: sampleType
-                                ) {
-                                    insulinSamples.append(adjustedSample)
-                                }
-                            }
-
-                            let newEvent = PumpHistoryEvent(
-                                id: event.id,
-                                type: .tempBasal,
-                                timestamp: event.timestamp,
-                                amount: Decimal(valueRounded),
-                                duration: event.duration
-                            )
-
-                            if let sample = self.createSample(for: newEvent, sampleType: sampleType) {
-                                insulinSamples.append(sample)
-                            }
-                        }
-
-                    default:
-                        break
+                let current = Dictionary(grouping: pending, by: \.id)
+                let valid = insulinEvents.filter { current[$0.id] == [$0] }
+                for event in valid where event.type == .bolus {
+                    if let sample = self.createSample(for: event, sampleType: sampleType) {
+                        insulinSamples.append(sample)
+                        submitted.append(event)
                     }
+                }
+                let timeline = try PumpEventStored.basalTimeline(for: valid, in: context)
+                for upload in PumpEventStored.basalUploads(for: valid, in: timeline, to: .health) {
+                    let event = upload.event
+                    let units = self.deviceDataManager?.pumpManager?
+                        .roundToSupportedBolusVolume(units: upload.units) ?? upload.units
+                    let sample = HKQuantitySample(
+                        type: sampleType,
+                        quantity: HKQuantity(unit: .internationalUnit(), doubleValue: units),
+                        start: event.timestamp,
+                        end: upload.end,
+                        metadata: [
+                            HKMetadataKeyExternalUUID: event.id,
+                            HKMetadataKeySyncIdentifier: event.id,
+                            HKMetadataKeySyncVersion: self.syncVersionStore.reserveNextVersion(for: event.id, minimum: 2),
+                            HKMetadataKeyInsulinDeliveryReason: HKInsulinDeliveryReason.basal.rawValue,
+                            AppleHealthConfig.TrioInsulinType: self.insulinTypeTitle(event.insulinType)
+                        ]
+                    )
+                    insulinSamples.append(sample)
+                    if upload.requested { submitted.append(event) }
                 }
             }
 
@@ -481,34 +484,13 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
 
                 try await healthKitStore.save(insulinSamples)
                 debug(.healthKit, "Uploaded \(insulinSamples.count) insulin samples to Apple Health")
-                await updateInsulinAsUploaded(insulinEvents)
+                await updateInsulinAsUploaded(submitted)
             } catch {
                 warning(.healthKit, "Uploading insulin samples to Apple Health failed", error: error)
             }
         } catch {
             warning(.healthKit, "Fetching temp basals for Apple Health upload failed", error: error)
         }
-    }
-
-    // Helper function to perform binary search on the sorted entries by timestamp
-    private func binarySearch(entries: [PumpEventStored], timestamp: Date) -> Int? {
-        var lowerBound = 0
-        var upperBound = entries.count - 1
-
-        while lowerBound <= upperBound {
-            let midIndex = (lowerBound + upperBound) / 2
-            guard let midTimestamp = entries[midIndex].timestamp else { return nil }
-
-            if midTimestamp == timestamp {
-                return midIndex
-            } else if midTimestamp < timestamp {
-                lowerBound = midIndex + 1
-            } else {
-                upperBound = midIndex - 1
-            }
-        }
-
-        return nil
     }
 
     /// Insulin type recorded with the dose; the pump's current type is only a
@@ -563,7 +545,7 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
             metadata: [
                 HKMetadataKeyExternalUUID: event.id,
                 HKMetadataKeySyncIdentifier: event.id,
-                HKMetadataKeySyncVersion: 1,
+                HKMetadataKeySyncVersion: syncVersionStore.reserveNextVersion(for: event.id, minimum: 1),
                 HKMetadataKeyInsulinDeliveryReason: deliveryReason.rawValue,
                 AppleHealthConfig.TrioInsulinType: insulinTypeTitle(event.insulinType, isExternal: event.isExternal ?? false)
             ]
@@ -572,82 +554,24 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
         return sample
     }
 
-    // Helper function to process a predecessor temp basal entry and adjust overlapping durations
-    private func processPredecessorEntry(
-        _ predecessorEntry: PumpEventStored,
-        nextEventTimestamp: Date,
-        sampleType: HKQuantityType
-    ) -> HKQuantitySample? {
-        // Ensure the predecessor entry has the necessary data
-        guard let predecessorTimestamp = predecessorEntry.timestamp,
-              let predecessorEntryId = predecessorEntry.id else { return nil }
-
-        // Calculate the original end date of the predecessor temp basal
-        let predecessorDurationMinutes = predecessorEntry.tempBasal?.duration ?? 0
-        let predecessorEndDate = predecessorTimestamp.addingTimeInterval(TimeInterval(predecessorDurationMinutes * 60))
-
-        // Check if the predecessor temp basal overlaps with the next event
-        if predecessorEndDate > nextEventTimestamp {
-            // Same uncatchable-exception guard as `createSample`: the adjustment can only shorten
-            // the span, never invert it.
-            guard nextEventTimestamp >= predecessorTimestamp else {
-                warning(
-                    .healthKit,
-                    "Skipping temporary basal \(predecessorEntryId): ends \(nextEventTimestamp) before it starts \(predecessorTimestamp)"
-                )
-                return nil
-            }
-            // Adjust the end date to the start of the next event to prevent overlap
-            let adjustedEndDate = nextEventTimestamp
-            // Precise duration in seconds
-            let adjustedDuration = adjustedEndDate.timeIntervalSince(predecessorTimestamp)
-            // Precise duration in hours
-            let adjustedDurationHours = adjustedDuration / 3600
-
-            // Calculate the insulin rate and adjusted delivered units;
-            // a finalized row already reports what the truncated span delivered
-            let predecessorEntryRate = predecessorEntry.tempBasal?.rate?.doubleValue ?? 0
-            let adjustedDeliveredUnits = predecessorEntry.tempBasal?.deliveredUnits?.doubleValue
-                ?? adjustedDurationHours * predecessorEntryRate
-            let adjustedDeliveredUnitsRounded = deviceDataManager?.pumpManager?
-                .roundToSupportedBolusVolume(units: adjustedDeliveredUnits) ?? adjustedDeliveredUnits
-
-            // Create the HealthKit quantity sample with the appropriate metadata
-            // Intentionally do it here manually and do not use `createSample()` to handle utmost precise `end`.
-            let sample = HKQuantitySample(
-                type: sampleType,
-                quantity: HKQuantity(unit: .internationalUnit(), doubleValue: Double(adjustedDeliveredUnitsRounded)),
-                start: predecessorTimestamp,
-                end: adjustedEndDate,
-                metadata: [
-                    HKMetadataKeyExternalUUID: predecessorEntryId,
-                    HKMetadataKeySyncIdentifier: predecessorEntryId,
-                    HKMetadataKeySyncVersion: 2, // set the version # to 2, as we update an entry. initial version is 1.
-                    HKMetadataKeyInsulinDeliveryReason: HKInsulinDeliveryReason.basal.rawValue,
-                    AppleHealthConfig.TrioInsulinType: insulinTypeTitle(predecessorEntry.insulinType)
-                ]
-            )
-
-            // Create and return the HealthKit sample for the adjusted event
-            return sample
-        }
-
-        // If there is no overlap, no adjustment is needed
-        return nil
-    }
-
     private func updateInsulinAsUploaded(_ insulin: [PumpHistoryEvent]) async {
-        let context = CoreDataStack.shared.newTaskContext()
+        guard !insulin.isEmpty else { return }
+        let context = coreDataStack.newTaskContext()
         context.name = "updateInsulinAsUploaded"
         await context.perform {
-            let ids = insulin.map(\.id) as NSArray
+            PumpEventStored.doseCommitLock.lock()
+            defer { PumpEventStored.doseCommitLock.unlock() }
+            context.mergePolicy = NSErrorMergePolicy
+            let sent = Dictionary(insulin.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            let ids = Array(sent.keys) as NSArray
             let fetchRequest: NSFetchRequest<PumpEventStored> = PumpEventStored.fetchRequest()
             fetchRequest.predicate = NSPredicate(format: "id IN %@", ids)
 
             do {
                 let results = try context.fetch(fetchRequest)
                 for result in results {
-                    result.isUploadedToHealth = true
+                    guard let id = result.id, let snapshot = sent[id] else { continue }
+                    result.acknowledgeUpload(snapshot, to: .health)
                 }
 
                 guard context.hasChanges else { return }
@@ -736,6 +660,60 @@ final class BaseHealthKitManager: HealthKitManager, Injectable {
 enum HealthKitPermissionRequestStatus {
     case needRequest
     case didRequest
+}
+
+/// Monotonic per-event reservations of `HKMetadataKeySyncVersion` for HealthKit
+/// sample replacement. HealthKit replaces a stored sample only when the newly saved
+/// sample carries the same sync identifier and a strictly greater sync version, so the
+/// next reserved version must always exceed every version previously written for that
+/// identifier. Reservations are persisted in UserDefaults: they survive app restarts,
+/// and a failed save burns its reservation instead of reusing it, so a retry can never
+/// write a version HealthKit has already rejected.
+final class HealthSyncVersionStore {
+    /// Serializes read-modify-write across every instance in the process, so two
+    /// stores sharing one UserDefaults suite can never reserve the same version.
+    private static let reservationLock = NSLock()
+
+    private let defaults: UserDefaults
+    private let defaultsKey = "Trio.HealthKit.InsulinSyncVersions"
+    // The empty key cannot be a pump event identifier. It retains the highest
+    // prior reservation when the bounded dictionary rolls over.
+    private static let floorKey = ""
+    static let batchLimit = 512
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    /// Reserve the version for the next sample carrying `id`. The first reservation
+    /// for an id never seen before is at least 3: the fixed-version writer that
+    /// preceded this store wrote 1 for an initial sample and 2 for an adjusted
+    /// predecessor, so either may already exist in HealthKit and only a version above
+    /// both replaces them. Every later reservation is strictly greater than the last
+    /// one, and never lower than `minimum`.
+    func reserveNextVersion(for id: String, minimum: Int) -> Int {
+        Self.reservationLock.lock()
+        defer { Self.reservationLock.unlock() }
+
+        var versions = (defaults.object(forKey: defaultsKey) as? [String: Int]) ?? [:]
+        // A late correction may refer to any earlier batch. Retain the upper
+        // bound in the same defaults transaction as the first new reservation.
+        if versions.count >= Self.batchLimit {
+            versions = [Self.floorKey: versions.values.max() ?? 2]
+        }
+        let previous = max(versions[id] ?? 2, versions[Self.floorKey] ?? 2)
+        let reserved = max(previous + 1, minimum)
+        versions[id] = reserved
+        defaults.set(versions, forKey: defaultsKey)
+        return reserved
+    }
+
+    /// Reservation for `id` in the current batch, if present.
+    func reservedVersion(for id: String) -> Int? {
+        Self.reservationLock.lock()
+        defer { Self.reservationLock.unlock() }
+        return (defaults.object(forKey: defaultsKey) as? [String: Int])?[id]
+    }
 }
 
 enum HKError: Error {

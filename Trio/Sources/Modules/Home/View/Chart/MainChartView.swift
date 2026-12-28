@@ -39,12 +39,14 @@ struct MainChartView: View {
     var state: Home.StateModel
 
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     /// Date under the finger while inspecting, else nil. Owned by Home, which draws the
     /// readout in the meal slot; the chart only writes it.
     @Binding var selection: Date?
 
     @State var mainChartHasInitialized = false
+    @State private var needsForegroundRefresh = false
 
     // MARK: - Continuous zoom / pan state
 
@@ -107,6 +109,24 @@ struct MainChartView: View {
     @State private var cobIobPlotFrame: CGRect = .zero
 
     var body: some View {
+        Group {
+            if scenePhase == .background {
+                Color.clear
+                    .frame(
+                        width: viewportWidth,
+                        height: basalHeight + mainHeight + cobIobHeight,
+                        alignment: .topLeading
+                    )
+            } else {
+                activeChartBody
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            handleScenePhaseChange(newPhase)
+        }
+    }
+
+    private var activeChartBody: some View {
         ZStack(alignment: .topLeading) {
             MainChartCanvas(
                 state: state,
@@ -166,14 +186,20 @@ struct MainChartView: View {
         )
         .clipped()
         .contentShape(Rectangle())
-        .onPreferenceChange(CobIobPlotFrameKey.self) { cobIobPlotFrame = $0 }
+        .onPreferenceChange(CobIobPlotFrameKey.self) { next in
+            if abs(next.minX - cobIobPlotFrame.minX) > 0.5 ||
+                abs(next.minY - cobIobPlotFrame.minY) > 0.5 ||
+                abs(next.width - cobIobPlotFrame.width) > 0.5 ||
+                abs(next.height - cobIobPlotFrame.height) > 0.5
+            {
+                cobIobPlotFrame = next
+            }
+        }
         .simultaneousGesture(panAndInspectGesture)
         .simultaneousGesture(magnifyGesture)
         .simultaneousGesture(TapGesture(count: 2).onEnded { cycleZoomPreset() })
         .onDisappear {
-            momentumTask?.cancel()
-            inspectHoldTask?.cancel()
-            edgePanTask?.cancel()
+            cancelInteractiveTasks()
         }
         .onChange(of: scrollPosition) {
             updateRenderWindow()
@@ -207,6 +233,42 @@ struct MainChartView: View {
         // needs on-device VoiceOver verification to avoid misrepresenting trends.)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(chartAccessibilitySummary))
+    }
+
+    private func cancelInteractiveTasks() {
+        momentumTask?.cancel()
+        momentumTask = nil
+        inspectHoldTask?.cancel()
+        inspectHoldTask = nil
+        edgePanTask?.cancel()
+        edgePanTask = nil
+        touchDownTime = nil
+        isInspectLatched = false
+        lastTouchLocation = nil
+        panBaseline = nil
+        if pinchAnchor != nil {
+            pinchScale = 1
+            pinchAnchor = nil
+        }
+        if selection != nil {
+            selection = nil
+        }
+    }
+
+    private func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        if newPhase != .active {
+            cancelInteractiveTasks()
+        }
+        if newPhase == .background {
+            needsForegroundRefresh = true
+        } else if needsForegroundRefresh {
+            state.updateStartEndMarkers()
+            scrollToTrailingEdge()
+            updateRenderWindow(force: true)
+            if newPhase == .active {
+                needsForegroundRefresh = false
+            }
+        }
     }
 
     /// Spoken summary of the visible glucose: latest value and the min–max range.

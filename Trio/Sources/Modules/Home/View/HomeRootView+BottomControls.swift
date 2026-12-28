@@ -451,12 +451,13 @@ extension Home.RootView {
         /// ensure that state.lastPumpBolus has a value, i.e. there is a last bolus done by the pump and not an external bolus
         /// - TRUE:  show the pump bolus
         /// - FALSE:  do not show a progress bar at all
-        if let bolusTotal = state.lastPumpBolus?.bolus?.amount {
-            let bolusFraction = progress * bolusTotal.decimalValue
+        if let amounts = trioBolusProgress(
+            programmedAmount: state.lastPumpBolus?.bolus?.programmedAmount as Decimal?,
+            actualAmount: state.lastPumpBolus?.bolus?.amount as Decimal?, progress: progress) {
             let bolusString =
-                (bolusProgressFormatter.string(from: bolusFraction as NSNumber) ?? "0")
-                    + String(localized: " of ", comment: "Bolus string partial message: 'x U of y U' in home view")
-                    + bolusTotal.decimalValue.formatted(.insulin)
+                (bolusProgressFormatter.string(from: amounts.delivered as NSNumber) ?? "0")
+                    + String(localized: " of ", comment: "Bolus string partial message: 'x U of y U' in home view") +
+                    amounts.total.formatted(.insulin)
                     + String(localized: " U", comment: "Insulin unit")
             let bolusLabel = state
                 .bolusStatus == .inProgress ? String(localized: "Bolusing") : String(localized: "Initiating…")

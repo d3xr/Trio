@@ -27,6 +27,7 @@ extension Treatments {
 
         var predictions: Predictions?
         var amount: Decimal = 0
+        private var amountEnteredManually = false
         var insulinRecommended: Decimal = 0
         var insulinRequired: Decimal = 0
         var units: GlucoseUnits = .mgdL
@@ -504,6 +505,15 @@ extension Treatments {
 
         // MARK: - Button tasks
 
+        func markBolusAmountEnteredManually() {
+            amountEnteredManually = true
+        }
+
+        func useRecommendedBolusAmount() {
+            amount = insulinCalculated
+            amountEnteredManually = false
+        }
+
         func invokeTreatmentsTask() {
             Task {
                 await MainActor.run {
@@ -522,6 +532,7 @@ extension Treatments {
                 }
 
                 if isInsulinGiven {
+                    let direct = amountEnteredManually && !externalInsulin
                     let delivered = await handleInsulin(isExternal: externalInsulin)
 
                     // Only once the bolus command was accepted does anything get scheduled: an
@@ -533,6 +544,7 @@ extension Treatments {
                             bolusAmount: amount
                         )
                     }
+                    if direct { return }
                 } else {
                     // No insulin: with the reminder set this is a standalone timer over the
                     // entered meal (or no meal at all), so start it right away.
@@ -668,19 +680,33 @@ extension Treatments {
             }
 
             let maxAmount = Double(min(amount, maxBolus))
+            guard let selectedPump = apsManager.pumpManager else {
+                await MainActor.run {
+                    self.isAwaitingDeterminationResult = false
+                    self.showDeterminationFailureAlert = true
+                    self.determinationFailureMessage = String(localized: "Pump not set")
+                }
+                return false
+            }
+            let activation: BolusActivationType = amountEnteredManually ? .manualNoRecommendation : .manualRecommendationAccepted
 
             do {
                 let authenticated = try await unlockmanager.unlock()
                 if authenticated {
-                    // show loading animation
-                    await MainActor.run {
-                        self.isAwaitingDeterminationResult = true
-                    }
-                    info(.bolus, "Bolus of \(maxAmount) U requested")
-
+                    await MainActor.run { self.isAwaitingDeterminationResult = activation != .manualNoRecommendation }
                     var enacted = false
-                    await apsManager.enactBolus(amount: maxAmount, isSMB: false) { success, _ in
+                    await apsManager.enactBolus(amount: maxAmount, activationType: activation, expectedPump: selectedPump) { [weak self] success, message in
                         enacted = success
+                        Task { @MainActor in
+                            guard let self, self.isActive else { return }
+                            if success {
+                                if activation == .manualNoRecommendation { self.hideModal() }
+                                return
+                            }
+                            self.isAwaitingDeterminationResult = false
+                            self.showDeterminationFailureAlert = true
+                            self.determinationFailureMessage = message
+                        }
                     }
                     return enacted
                 }

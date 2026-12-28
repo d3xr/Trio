@@ -52,6 +52,7 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
     @Injected() private var deviceLogStore: DeviceLogStore!
     // lazy to avoid circular dependency (NightscoutManager → PumpHistoryStorage)
     private var resolver: Resolver?
+    private let coreDataStack: CoreDataStack
     // serializes event batches: a PM may report again before the prior store finished
     private var pumpEventsTask: Task<Void, Never>?
 
@@ -68,17 +69,35 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
     let suspended = PassthroughSubject<Bool, Never>()
 
     @SyncAccess private var pumpUpdateCancellable: AnyCancellable?
+    private var pumpDataUpdateInProgress = false
     private var pumpUpdatePromise: Future<Bool, Never>.Promise?
+    private var pumpDataBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @SyncAccess var loopInProgress: Bool = false
 
     var pumpManager: PumpManagerUI? {
+        get { accessLock.withLock { pumpManagerValue } }
+        set { accessLock.withLock { pumpManagerValue = newValue } }
+    }
+
+    private var pumpManagerValue: PumpManagerUI? {
         didSet {
             lastPumpEventQueryStart = nil
             if let oldValue = oldValue {
                 trioAlertManager?.unregister(managerIdentifier: oldValue.pluginIdentifier)
             }
-            if let pumpManager = pumpManager {
-                // Queue before delegate, so no delegate call lands on the default main queue
+            if let pumpManager = pumpManagerValue {
+                if let walnut = pumpManager as? WalnutPumpManager {
+                    walnut.trioBasalScheduleProvider = { [weak self] in
+                        guard let self else { return nil }
+                        let entries = self.storage.retrieve(
+                            OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self
+                        ) ?? [BasalProfileEntry](from: OpenAPS.defaults(for: OpenAPS.Settings.basalProfile)) ?? []
+                        guard !entries.isEmpty else { return nil }
+                        return BasalRateSchedule(dailyItems: entries.map {
+                            RepeatingScheduleValue(startTime: TimeInterval($0.minutes * 60), value: Double($0.rate))
+                        })
+                    }
+                }
                 pumpManager.delegateQueue = processQueue
                 pumpManager.pumpManagerDelegate = self
 
@@ -93,6 +112,7 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
                 /// Since the pump manager has been successfully instantiated from its saved state,
                 /// copy its rawValue to rawPumpManager which will be saved to persistant storage.
                 processQueue.async {
+                    guard self.pumpManager === pumpManager else { return }
                     self.rawPumpManager = pumpManager.rawValue
                     UserDefaults.standard.clearLegacyPumpManagerRawValue()
                 }
@@ -184,7 +204,7 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
                 storage.save(modifiedPreferences, as: OpenAPS.Settings.preferences)
                 // Remove OpenAPS_Battery entries
                 Task {
-                    let context = CoreDataStack.shared.newTaskContext()
+                    let context = coreDataStack.newTaskContext()
                     context.name = "deleteBatteryEntries"
                     await context.perform {
                         let fetchRequest: NSFetchRequest<OpenAPS_Battery> = OpenAPS_Battery.fetchRequest()
@@ -229,8 +249,9 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
     let pumpActivatedAtDate = CurrentValueSubject<Date?, Never>(nil)
     let pumpName = CurrentValueSubject<String, Never>("Pump")
 
-    init(resolver: Resolver) {
+    init(resolver: Resolver, coreDataStack: CoreDataStack = .shared) {
         self.resolver = resolver
+        self.coreDataStack = coreDataStack
         injectServices(resolver)
         removeLegacyReservoirFile()
         setupPumpManager()
@@ -253,10 +274,16 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
     }
 
     func setupPumpManager() {
-        if let pumpManagerRawValue = rawPumpManager ?? UserDefaults.standard.legacyPumpManagerRawValue {
-            pumpManager = pumpManagerFromRawValue(pumpManagerRawValue)
-        } else {
-            pumpManager = nil
+        let shouldArmHeartbeat: Bool = accessLock.withLock {
+            let saved = rawPumpManager ?? UserDefaults.standard.legacyPumpManagerRawValue
+            pumpManager = saved.flatMap { pumpManagerFromRawValue($0) }
+            return pumpManager != nil && !cgmProvidesBLEHeartbeat
+        }
+        if shouldArmHeartbeat {
+            updatePumpBLEHeartbeat(
+                lastCGMReadingDate: glucoseStorage.lastGlucoseDate(),
+                expectedCGMReadingInterval: lastPumpHeartbeatRequest?.expectedCGMReadingInterval
+            )
         }
     }
 
@@ -270,6 +297,11 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
         if providesBLEHeartbeat {
             lastPumpHeartbeatRequest = nil
             pumpManager?.setBLEHeartbeatRequest(nil)
+        } else if lastPumpHeartbeatRequest == nil {
+            updatePumpBLEHeartbeat(
+                lastCGMReadingDate: glucoseStorage.lastGlucoseDate(),
+                expectedCGMReadingInterval: nil
+            )
         }
     }
 
@@ -302,6 +334,8 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
         func update(_: Future<Bool, Never>.Promise?) {}
 
         processQueue.safeSync {
+            guard !pumpDataUpdateInProgress else { return }
+            pumpDataUpdateInProgress = true
             lastHeartBeatTime = date
             updatePumpData()
         }
@@ -316,20 +350,32 @@ final class BaseDeviceDataManager: DeviceDataManager, Injectable {
 
         debug(.pump, "Updating pump data")
         processQueue.safeSync {
-            pumpManager.ensureCurrentPumpData { _ in
-                debug(.pump, "Pump data updated")
-                self.updateUpdateFinished(true)
+            endBackgroundTaskSafely(&pumpDataBackgroundTaskID, taskName: "Pump Data Update")
+            pumpDataBackgroundTaskID = startBackgroundTask(withName: "Pump Data Update")
+            pumpManager.ensureCurrentPumpData { [weak self] _ in
+                guard let self else { return }
+                self.processQueue.async {
+                    guard self.pumpManager === pumpManager else {
+                        self.pumpDataUpdateInProgress = false
+                        endBackgroundTaskSafely(&self.pumpDataBackgroundTaskID, taskName: "Pump Data Update")
+                        return
+                    }
+                    debug(.pump, "Pump data updated.")
+                    self.updateUpdateFinished(true)
+                }
             }
         }
     }
 
     private func updateUpdateFinished(_ recommendsLoop: Bool) {
+        pumpDataUpdateInProgress = false
         pumpUpdateCancellable = nil
         pumpUpdatePromise = nil
         if !recommendsLoop {
             debug(.loop, "Requesting loop without fresh pump data")
         }
         self.recommendsLoop.send()
+        endBackgroundTaskSafely(&pumpDataBackgroundTaskID, taskName: "Pump Data Update")
     }
 
     public func pumpManagerTypeByIdentifier(_ identifier: String) -> PumpManagerUI.Type? {
@@ -367,12 +413,70 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
     // Display-only hint for pump UIs; Trio doesn't report one.
     var automatedTreatmentState: AutomatedTreatmentState? { nil }
 
+    static func walnutBasalProfile(from schedule: LoopKit.BasalRateSchedule) -> [BasalProfileEntry] {
+        schedule.items.map { item in
+            let minutes = Int(item.startTime / 60)
+            return BasalProfileEntry(
+                start: String(format: "%02d:%02d:00", minutes / 60, minutes % 60),
+                minutes: minutes,
+                rate: Decimal(item.value)
+            )
+        }
+    }
+
     func pumpManager(
-        _: LoopKit.PumpManager,
-        didRequestBasalRateScheduleChange _: LoopKit.BasalRateSchedule,
-        completion _: @escaping (Error?) -> Void
+        _ manager: LoopKit.PumpManager,
+        didRequestBasalRateScheduleChange schedule: LoopKit.BasalRateSchedule,
+        completion: @escaping (Error?) -> Void
     ) {
-        debug(.pump, "Pump requested a basal schedule change; not supported")
+        guard manager is WalnutPumpManager else {
+            completion(WalnutManagerError.message(String(localized: "Unsupported basal schedule change")))
+            return
+        }
+        dispatchPrecondition(condition: .onQueue(processQueue))
+        let items = schedule.items
+        guard pumpManager === manager, items.count <= 48, items.first?.startTime == 0,
+              zip(items, items.dropFirst()).allSatisfy({ $0.startTime < $1.startTime }),
+              items.allSatisfy({
+                  $0.startTime.isFinite && (0 ..< 86400).contains($0.startTime) &&
+                      $0.startTime.truncatingRemainder(dividingBy: 1800) == 0 &&
+                      $0.value.isFinite && $0.value > 0
+              })
+        else {
+            completion(WalnutManagerError.message(String(localized: "Unable to adopt the pump's basal schedule")))
+            return
+        }
+
+        let profile = Self.walnutBasalProfile(from: schedule)
+        guard let profiles = resolver?.resolve(TherapyProfileManager.self) else {
+            completion(TherapyProfileError.storageFailed)
+            return
+        }
+        Task {
+            await profiles.loadProfiles()
+            let active = profiles.activeProfile()
+            do {
+                // Adopting a pump read must update the named profile without writing back to the pump.
+                try await profiles.saveLiveSettings(
+                    expectedActiveName: active.name,
+                    expectedFingerprint: active.fingerprint(units: .mgdL),
+                    writesBasalSchedule: false
+                ) { [self] in
+                    try accessLock.withLock {
+                        guard pumpManagerValue === manager else { throw CancellationError() }
+                        var saved = false
+                        storage.transaction { storage in
+                            storage.save(profile, as: OpenAPS.Settings.basalProfile)
+                            saved = storage.retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self) == profile
+                        }
+                        guard saved else { throw TherapyProfileError.storageFailed }
+                    }
+                }
+                processQueue.async { completion(nil) }
+            } catch {
+                processQueue.async { completion(error) }
+            }
+        }
     }
 
     func pumpManagerPumpWasReplaced(_: PumpManager) {
@@ -393,16 +497,42 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
             debug(.pump, "Ignoring a state update from the deleted pump manager")
             return
         }
-        rawPumpManager = pumpManager.rawValue
-        if self.pumpManager == nil, let newPumpManager = pumpManager as? PumpManagerUI {
-            self.pumpManager = newPumpManager
+        accessLock.withLock {
+            guard !(pumpManager is WalnutPumpManager) || pumpManagerValue === pumpManager else { return }
+            rawPumpManager = pumpManager.rawValue
+            if pumpManagerValue == nil, let newPumpManager = pumpManager as? PumpManagerUI {
+                pumpManagerValue = newPumpManager
+            }
+            pumpName.send(pumpManager.localizedTitle)
         }
-        pumpName.send(pumpManager.localizedTitle)
     }
 
-    /// heartbeat with pump occurs some issues in the backgroundtask - so never used
-    func pumpManagerBLEHeartbeatDidFire(_: PumpManager) {
-        debug(.pump, "Pump BLE heartbeat fired")
+    func pumpManagerBLEHeartbeatDidFire(_ manager: PumpManager) {
+        processQueue.safeSync {
+            guard manager is WalnutPumpManager, pumpManager === manager else { return }
+            guard !cgmProvidesBLEHeartbeat,
+                  let fetchGlucose = resolver?.resolve(FetchGlucoseManager.self)
+            else {
+                heartbeat(date: Date())
+                return
+            }
+            let heartbeatBGTask = startBackgroundTask(withName: "Pump BLE Heartbeat")
+            Task { [weak self] in
+                await fetchGlucose.fetchGlucoseForPumpHeartbeat()
+                guard let self else {
+                    endBackgroundTaskOnce(heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                    return
+                }
+                self.processQueue.async {
+                    guard self.pumpManager === manager else {
+                        endBackgroundTaskOnce(heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                        return
+                    }
+                    self.heartbeat(date: Date())
+                    endBackgroundTaskOnce(heartbeatBGTask, taskName: "Pump BLE Heartbeat")
+                }
+            }
+        }
     }
 
     func pumpManagerMustProvideBLEHeartbeat(_: PumpManager) -> Bool {
@@ -414,11 +544,18 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
     /// Updates the most recent row from the last 30 minutes rather than appending one per status
     /// update. A pump that does not report a battery (e.g. a pod) still writes a row, with
     /// `display` false, which is what hides the pill.
-    private func storeBatteryStatus(_ status: PumpManagerStatus) {
+    private func storeBatteryStatus(_ status: PumpManagerStatus, pumpManager: PumpManager? = nil) {
         let percent = Int((status.pumpBatteryChargeRemaining ?? 1) * 100)
         let display = status.pumpBatteryChargeRemaining != nil
+        // Home shows this row's date as the last pump communication. Walnut reports status without
+        // contacting the pump (attach, history publication), so use the time the pump last answered.
+        var contactDate = Date()
+        if let walnut = pumpManager as? WalnutPumpManager {
+            guard let answeredAt = walnut.snapshot?.readAt else { return }
+            contactDate = answeredAt
+        }
 
-        let context = CoreDataStack.shared.newTaskContext()
+        let context = coreDataStack.newTaskContext()
         context.name = "storeBatteryStatus"
         context.perform {
             let fetchRequest: NSFetchRequest<OpenAPS_Battery> = OpenAPS_Battery.fetchRequest()
@@ -427,6 +564,12 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
             fetchRequest.fetchLimit = 1
 
             do {
+                if pumpManager is WalnutPumpManager {
+                    let newest: NSFetchRequest<OpenAPS_Battery> = OpenAPS_Battery.fetchRequest()
+                    newest.sortDescriptors = [NSSortDescriptor(key: "date", ascending: false)]
+                    newest.fetchLimit = 1
+                    if let stored = try context.fetch(newest).first?.date, stored >= contactDate { return }
+                }
                 let results = try context.fetch(fetchRequest)
                 let batteryToStore: OpenAPS_Battery
 
@@ -437,7 +580,7 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
                     batteryToStore.id = UUID()
                 }
 
-                batteryToStore.date = Date()
+                batteryToStore.date = contactDate
                 batteryToStore.percent = Double(percent)
                 batteryToStore.voltage = nil
                 batteryToStore.status = percent > 10 ? BatteryState.normal.rawValue : BatteryState.low.rawValue
@@ -453,6 +596,7 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
 
     func pumpManager(_ pumpManager: PumpManager, didUpdate status: PumpManagerStatus, oldStatus: PumpManagerStatus) {
         dispatchPrecondition(condition: .onQueue(processQueue))
+        guard !(pumpManager is WalnutPumpManager) || self.pumpManager === pumpManager else { return }
         debug(
             .pump,
             "Pump status: bolusing \(status.bolusState != .noBolus), suspended \(status.basalDeliveryState?.isSuspended ?? false), battery \(status.pumpBatteryChargeRemaining.map { "\(Int($0 * 100))%" } ?? "n/a")"
@@ -467,7 +611,7 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
         }
 
         // Before any of the pump-specific branches below, which return early.
-        storeBatteryStatus(status)
+        storeBatteryStatus(status, pumpManager: pumpManager)
         pumpStatusStorage.storePumpStatus(status)
 
         switch status.bolusState {
@@ -551,6 +695,10 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
     func pumpManagerWantsDeletion(_ deletedManager: PumpManager) async {
         await withCheckedContinuation { continuation in
             processQueue.async {
+                guard self.pumpManager === deletedManager else {
+                    continuation.resume()
+                    return
+                }
                 self.deletedPumpManager = deletedManager as AnyObject
                 self.pumpManager = nil
                 // pumpManager's didSet keeps the saved state, so a manager that fails to decode at launch
@@ -575,7 +723,7 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
     }
 
     func pumpManager(
-        _: PumpManager,
+        _ manager: PumpManager,
         hasNewPumpEvents events: [NewPumpEvent],
         lastReconciliation _: Date?,
         replacePendingEvents: Bool,
@@ -584,12 +732,22 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
         dispatchPrecondition(condition: .onQueue(processQueue))
 
         let coveredSince = lastPumpEventQueryStart
+        let isWalnut = manager is WalnutPumpManager
+        guard !isWalnut || pumpManager === manager else {
+            completion(CancellationError())
+            return
+        }
+        let suppressedExternalUploadEventIDs: Set<String> = []
         pumpEventsTask = Task { [previousBatch = pumpEventsTask] in
             await previousBatch?.value
+            guard !isWalnut || pumpManager === manager else {
+                completion(CancellationError())
+                return
+            }
             do {
-                // filter buggy TBRs > maxBasal from MDT
-                let events = events.filter {
-                    // type is optional...
+                // A configured command limit cannot discard Walnut's measured delivery.
+                let events = isWalnut ? events : events.filter {
+                    // Filter invalid TBR history from MDT.
                     guard let type = $0.type, type == .tempBasal else { return true }
                     return $0.dose?.unitsPerHour ?? 0 <= Double(settingsManager.pumpSettings.maxBasal)
                 }
@@ -597,10 +755,14 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
                 let purgedUploadedIds = try await pumpHistoryStorage.storePumpEvents(
                     events,
                     replacePendingEvents: replacePendingEvents,
-                    coveredSince: coveredSince
+                    coveredSince: coveredSince,
+                    suppressedExternalUploadEventIDs: suppressedExternalUploadEventIDs
                 )
                 if let queryDate = Self.pumpEventQueryDate(after: events) {
-                    lastEventDate = queryDate
+                    accessLock.withLock {
+                        guard pumpManagerValue === manager else { return }
+                        lastEventDate = queryDate
+                    }
                 }
                 completion(nil)
                 // the pump withdrew these events; remove their NS treatments
@@ -620,7 +782,7 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
     }
 
     func pumpManager(
-        _: PumpManager,
+        _ manager: PumpManager,
         didReadReservoirValue units: Double,
         at _: Date,
         completion: @escaping (Result<
@@ -629,6 +791,10 @@ extension BaseDeviceDataManager: PumpManagerDelegate {
         >) -> Void
     ) {
         dispatchPrecondition(condition: .onQueue(processQueue))
+        guard !(manager is WalnutPumpManager) || pumpManager === manager else {
+            completion(.failure(CancellationError()))
+            return
+        }
         debug(.pump, "Reservoir \(units) U")
         broadcaster.notify(PumpReservoirObserver.self, on: processQueue) {
             $0.pumpReservoirDidChange(Decimal(units))

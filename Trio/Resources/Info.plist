@@ -96,7 +96,7 @@
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>TeamID</key>
-	<string>$(DEVELOPMENT_TEAM)</string>
+	<string>$(DEVELOPER_TEAM)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

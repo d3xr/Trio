@@ -4,18 +4,61 @@ import Foundation
 import OSLog
 import UIKit
 
+// Only GS1 writes supply this check. Capture it on the calling task before
+// Core Data schedules work on its private queue, where task locals can be lost.
+enum GS1WriteConsent {
+    @TaskLocal static var isCurrent: (() -> Bool)?
+}
+
+private final class GS1WriteContext: NSManagedObjectContext {
+    var consent: (() -> Bool)?
+
+    // The last synchronous check before submission is the commit boundary.
+    // Once submitted, a database write is never undone by deleting history.
+    override func save() throws {
+        if insertedObjects.contains(where: { $0 is GlucoseStored }), consent?() != true { throw CancellationError() }
+        try super.save()
+    }
+
+    // Batch inserts (including multiple backfill points) do not call save().
+    override func execute(_ request: NSPersistentStoreRequest) throws -> NSPersistentStoreResult {
+        if let insert = request as? NSBatchInsertRequest, insert.entityName == "GlucoseStored", consent?() != true { throw CancellationError() }
+        return try super.execute(request)
+    }
+}
+
+/// A remote notification can arrive during an explicit drain. Serialize the
+/// entire read/merge, including suspension on the main context and token recovery.
+private actor PersistentHistoryDrains {
+    private var tail: Task<Void, Never>?
+
+    func run(_ operation: @escaping @Sendable () async -> Void) async {
+        let previous = tail
+        let next = Task {
+            await previous?.value
+            await operation()
+        }
+        tail = next
+        await next.value
+    }
+}
+
 class CoreDataStack: ObservableObject {
     static let shared = CoreDataStack()
     static let identifier = "CoreDataStack"
 
     private var notificationToken: NSObjectProtocol?
     private let inMemory: Bool
+    private let usesAppHistoryToken: Bool
+    private let tokenLock = NSLock()
+    private var isolatedToken: NSPersistentHistoryToken?
 
     /// Debounces `NSPersistentStoreRemoteChange` bursts into a single history fetch + merge.
     /// Lossless, since `fetchHistory(after: lastToken)` drains all accumulated transactions.
     private let remoteChangeSubject = PassthroughSubject<Void, Never>()
     private var remoteChangeCancellable: AnyCancellable?
     private let historyQueue = DispatchQueue(label: "CoreDataStack.history", qos: .utility)
+    private let historyDrains = PersistentHistoryDrains()
 
     let persistentContainer: NSPersistentContainer
 
@@ -39,8 +82,10 @@ class CoreDataStack: ObservableObject {
 
     private static let uploadFlags: Set<String> = ["isUploadedToNS", "isUploadedToHealth", "isUploadedToTidepool"]
 
-    private init(inMemory: Bool = false) {
+    private init(inMemory: Bool = false, storeURL: URL? = nil) {
         self.inMemory = inMemory
+        // Explicit test databases and previews must not reuse the app's history cursor.
+        usesAppHistoryToken = !inMemory && storeURL == nil
 
         // Initialize persistent container immediately
         persistentContainer = NSPersistentContainer(
@@ -52,7 +97,9 @@ class CoreDataStack: ObservableObject {
             fatalError("Failed \(DebuggingIdentifiers.failed) to retrieve a persistent store description")
         }
 
-        if inMemory {
+        if let storeURL {
+            description.url = storeURL
+        } else if inMemory {
             description.url = URL(fileURLWithPath: "/dev/null")
         }
 
@@ -87,16 +134,21 @@ class CoreDataStack: ObservableObject {
     /// Save the last token to User defaults
     private var lastToken: NSPersistentHistoryToken? {
         get {
-            UserDefaults.standard.lastHistoryToken
+            if usesAppHistoryToken { return UserDefaults.standard.lastHistoryToken }
+            return tokenLock.withLock { isolatedToken }
         }
         set {
-            UserDefaults.standard.lastHistoryToken = newValue
+            if usesAppHistoryToken {
+                UserDefaults.standard.lastHistoryToken = newValue
+            } else {
+                tokenLock.withLock { isolatedToken = newValue }
+            }
         }
     }
 
     // Factory method for tests
-    static func createForTests() async throws -> CoreDataStack {
-        let stack = CoreDataStack(inMemory: true)
+    static func createForTests(storeURL: URL? = nil) async throws -> CoreDataStack {
+        let stack = CoreDataStack(inMemory: storeURL == nil, storeURL: storeURL)
         try await stack.initializeStack()
         return stack
     }
@@ -115,7 +167,10 @@ class CoreDataStack: ObservableObject {
             fatalError("Failed \(DebuggingIdentifiers.failed) to locate momd file")
         }
 
-        guard let model = NSManagedObjectModel(contentsOf: url) else {
+        // The bundle also carries the 1.0.2, Trio+ 44 and stock 1.1.0 migration sources.
+        // Never infer the runtime schema from the ordering of those files.
+        let current = url.appendingPathComponent("TrioCoreDataPersistentContainer.mom")
+        guard let model = NSManagedObjectModel(contentsOf: current) else {
             fatalError("Failed \(DebuggingIdentifiers.failed) to load momd file")
         }
 
@@ -126,7 +181,15 @@ class CoreDataStack: ObservableObject {
     func newTaskContext() -> NSManagedObjectContext {
         // Create a private queue context
         /// - Tag: newBackgroundContext
-        let taskContext = persistentContainer.newBackgroundContext()
+        let taskContext: NSManagedObjectContext
+        if let consent = GS1WriteConsent.isCurrent {
+            let guarded = GS1WriteContext(concurrencyType: .privateQueueConcurrencyType)
+            guarded.consent = consent
+            guarded.persistentStoreCoordinator = persistentContainer.persistentStoreCoordinator
+            taskContext = guarded
+        } else {
+            taskContext = persistentContainer.newBackgroundContext()
+        }
 
         taskContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
         taskContext.undoManager = nil
@@ -134,6 +197,10 @@ class CoreDataStack: ObservableObject {
     }
 
     func fetchPersistentHistory() async {
+        await historyDrains.run { [self] in await drainPersistentHistory() }
+    }
+
+    private func drainPersistentHistory() async {
         do {
             try await fetchPersistentHistoryTransactionsAndChanges()
         } catch let error as NSError where error.code == NSPersistentHistoryTokenExpiredError {
@@ -154,10 +221,33 @@ class CoreDataStack: ObservableObject {
             let viewContext = persistentContainer.viewContext
             let currentToken = persistentContainer.persistentStoreCoordinator
                 .currentPersistentHistoryToken(fromStores: nil)
-            lastToken = currentToken
             await viewContext.perform {
                 viewContext.refreshAllObjects()
             }
+            lastToken = currentToken
+        }
+    }
+
+    // Materialize the history while its task context is alive and on its own
+    // queue. The view context needs only ID notifications, ID sets and a cursor.
+    private struct HistoryBatch {
+        let notifications: [Foundation.Notification]
+        let changedIDs: Set<NSManagedObjectID>
+        let contentChangedIDs: Set<NSManagedObjectID>
+        let token: NSPersistentHistoryToken
+
+        init?(_ history: [NSPersistentHistoryTransaction]) {
+            guard let last = history.last else { return nil }
+            notifications = history.map { $0.objectIDNotification() }
+            let changes = history.flatMap { $0.changes ?? [] }
+            changedIDs = Set(changes.map(\.changedObjectID))
+            contentChangedIDs = Set(
+                changes.filter { change in
+                    guard change.changeType == .update, let updated = change.updatedProperties else { return true }
+                    return !updated.allSatisfy { CoreDataStack.uploadFlags.contains($0.name) }
+                }.map(\.changedObjectID)
+            )
+            token = last.token
         }
     }
 
@@ -166,42 +256,72 @@ class CoreDataStack: ObservableObject {
         taskContext.name = "persistentHistoryContext"
 //        debug(.coreData,"Start fetching persistent history changes from the store ... \(DebuggingIdentifiers.inProgress)")
 
-        try await taskContext.perform {
+        let batch = try await taskContext.perform {
             // Execute the persistent history change since the last transaction
             /// - Tag: fetchHistory
             let changeRequest = NSPersistentHistoryChangeRequest.fetchHistory(after: self.lastToken)
             let historyResult = try taskContext.execute(changeRequest) as? NSPersistentHistoryResult
-            if let history = historyResult?.result as? [NSPersistentHistoryTransaction], !history.isEmpty {
-                self.mergePersistentHistoryChanges(from: history)
-                return
-            }
+            return HistoryBatch(historyResult?.result as? [NSPersistentHistoryTransaction] ?? [])
         }
+        if let batch { await mergePersistentHistoryChanges(from: batch) }
     }
 
-    private func mergePersistentHistoryChanges(from history: [NSPersistentHistoryTransaction]) {
-//        debug(.coreData,"Received \(history.count) persistent history transactions")
+    private func mergePersistentHistoryChanges(from batch: HistoryBatch) async {
         // Update view context with objectIDs from history change request
         /// - Tag: mergeChanges
         let viewContext = persistentContainer.viewContext
-        let changes = history.flatMap { $0.changes ?? [] }
-        let changedObjectIDs = Set(changes.map(\.changedObjectID))
-        let contentChangedObjectIDs = Set(
-            changes.filter { change in
-                guard change.changeType == .update, let updated = change.updatedProperties else { return true }
-                return !updated.allSatisfy { Self.uploadFlags.contains($0.name) }
-            }.map(\.changedObjectID)
-        )
+        let changedObjectIDs = batch.changedIDs
+        let contentChangedObjectIDs = batch.contentChangedIDs
 
-        viewContext.perform {
-            for transaction in history {
-                viewContext.mergeChanges(fromContextDidSave: transaction.objectIDNotification())
-                self.lastToken = transaction.token
+        await viewContext.perform {
+            for notification in batch.notifications {
+                viewContext.mergeChanges(fromContextDidSave: notification)
             }
+
+            // Updating only BolusStored/TempBasalStored fields does not dirty the parent
+            // PumpEventStored row in SQLite, so NSFetchedResultsController/FetchRequest
+            // watching PumpEventStored can stay stale until the parent is refreshed.
+            // Work strictly on objects already registered in viewContext to avoid
+            // synchronous SQLite faulting on the main thread for unloaded events.
+            var notifiedObjectIDs = changedObjectIDs
+            var unmatchedBolusIDs = Set<NSManagedObjectID>()
+            var unmatchedTempBasalIDs = Set<NSManagedObjectID>()
+            for objectID in changedObjectIDs {
+                guard let entityName = objectID.entity.name,
+                      entityName == "BolusStored" || entityName == "TempBasalStored"
+                else { continue }
+                if let child = viewContext.registeredObject(for: objectID), !child.isFault, !child.isDeleted {
+                    for parentID in child.objectIDs(forRelationshipNamed: "pumpEvent") {
+                        if let parent = viewContext.registeredObject(for: parentID), !parent.isFault, !parent.isDeleted {
+                            viewContext.refresh(parent, mergeChanges: true)
+                            notifiedObjectIDs.insert(parentID)
+                        }
+                    }
+                } else if entityName == "BolusStored" {
+                    unmatchedBolusIDs.insert(objectID)
+                } else {
+                    unmatchedTempBasalIDs.insert(objectID)
+                }
+            }
+            if !unmatchedBolusIDs.isEmpty || !unmatchedTempBasalIDs.isEmpty {
+                for case let parent as PumpEventStored in viewContext.registeredObjects where !parent.isFault && !parent.isDeleted {
+                    let matchesBolus = !unmatchedBolusIDs.isEmpty &&
+                        parent.objectIDs(forRelationshipNamed: "bolus").contains(where: unmatchedBolusIDs.contains)
+                    let matchesTempBasal = !unmatchedTempBasalIDs.isEmpty &&
+                        parent.objectIDs(forRelationshipNamed: "tempBasal").contains(where: unmatchedTempBasalIDs.contains)
+                    if matchesBolus || matchesTempBasal {
+                        viewContext.refresh(parent, mergeChanges: true)
+                        notifiedObjectIDs.insert(parent.objectID)
+                    }
+                }
+            }
+
+            self.lastToken = batch.token
 
             // Notify app-side observers (services) about which objects changed. This history-sourced
             // change feed replaces the hand-rolled changedObjectsOnManagedObjectContextDidSavePublisher.
-            if !changedObjectIDs.isEmpty {
-                self.entityChangeSubject.send(changedObjectIDs)
+            if !notifiedObjectIDs.isEmpty {
+                self.entityChangeSubject.send(notifiedObjectIDs)
             }
             if !contentChangedObjectIDs.isEmpty {
                 self.contentChangeSubject.send(contentChangedObjectIDs)

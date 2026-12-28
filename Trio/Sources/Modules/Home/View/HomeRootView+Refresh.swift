@@ -21,7 +21,7 @@ struct HomePullOffsetReader: ViewModifier {
                 onChange(pull)
             }
         } else {
-            content
+            content.onPreferenceChange(HomePullOffsetKey.self) { onChange($0) }
         }
     }
 }
@@ -63,7 +63,9 @@ extension Home.RootView {
 
     /// Arms once per pull at the threshold; re-arms after the pull settles.
     func handlePullChange(_ offset: CGFloat) {
-        pullOffset = offset
+        if abs(pullOffset - offset) > 0.5 || (offset <= 0.5 && pullOffset != 0) {
+            pullOffset = offset <= 0.5 ? 0 : offset
+        }
         guard canForceLoop, !isForcingLoop else { return }
         if offset >= HomeLayout.refreshTriggerDistance, !isRefreshArmed {
             isRefreshArmed = true

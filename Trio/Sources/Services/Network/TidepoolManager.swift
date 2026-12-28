@@ -444,37 +444,26 @@ extension BaseTidepoolManager {
         do {
             let context = CoreDataStack.shared.newTaskContext()
             context.name = "uploadDose"
-            // Fetch all temp basal entries from Core Data for the last 24 hours
-            let results = try await CoreDataStack.shared.fetchEntitiesAsync(
-                ofType: PumpEventStored.self,
-                onContext: context,
-                predicate: NSCompoundPredicate(andPredicateWithSubpredicates: [
-                    NSPredicate.pumpHistoryLast24h,
-                    NSPredicate(format: "tempBasal != nil")
-                ]),
-                key: "timestamp",
-                ascending: true,
-                batchSize: 50
-            )
-
             // Build the upload payloads in the task context, then upload off the queue.
-            let (insulinDoseEvents, pumpEvents): ([DoseEntry], [PersistedPumpEvent]) = try await context
+            let (insulinDoseEvents, pumpEvents, submitted): ([DoseEntry], [PersistedPumpEvent], [PumpHistoryEvent]) = try await context
                 .perform {
-                    guard let existingTempBasalEntries = results as? [PumpEventStored] else {
-                        throw CoreDataError.fetchError(function: #function, file: #file)
+                    let existingTempBasalEntries = try PumpEventStored.basalTimeline(for: events, in: context)
+                    var submitted: [PumpHistoryEvent] = []
+                    var insulinDoseEvents = [DoseEntry]()
+                    for upload in PumpEventStored.basalUploads(for: events, in: existingTempBasalEntries, to: .tidepool) {
+                        let event = upload.event
+                        guard let rate = self.basalRate(at: event.timestamp),
+                              let entry = Self.makeTempBasalDose(
+                                  event: event, currentBasalRate: rate,
+                                  insulinType: self.insulinType(for: event), end: upload.end
+                              ) else { continue }
+                        insulinDoseEvents.append(entry)
+                        if upload.requested { submitted.append(event) }
                     }
-
-                    let insulinDoseEvents: [DoseEntry] = events.reduce([]) { result, event in
-                        var result = result
+                    for event in events {
                         switch event.type {
-                        case .tempBasal:
-                            result
-                                .append(
-                                    contentsOf: self
-                                        .processTempBasalEvent(event, existingTempBasalEntries: existingTempBasalEntries)
-                                )
                         case .bolus:
-                            guard let amount = event.amount else { return result }
+                            guard let amount = event.amount else { continue }
                             // an interrupted bolus programmed more than it delivered
                             let programmed = event.programmedAmount ?? amount
                             let bolusDoseEntry = DoseEntry(
@@ -491,11 +480,11 @@ extension BaseTidepoolManager {
                                 automatic: event.isSMB ?? true,
                                 manuallyEntered: event.isExternal ?? false
                             )
-                            result.append(bolusDoseEntry)
+                            insulinDoseEvents.append(bolusDoseEntry)
+                            submitted.append(event)
                         default:
                             break
                         }
-                        return result
                     }
 
                     debug(.tidepool, "Uploading \(insulinDoseEvents.count) dose entries to Tidepool")
@@ -526,7 +515,7 @@ extension BaseTidepoolManager {
                         }
                     }
 
-                    return (insulinDoseEvents, pumpEvents)
+                    return (insulinDoseEvents, pumpEvents, submitted)
                 }
 
             let doseResult = await TidepoolUploadSerializer.awaitUpload("dose") {
@@ -535,10 +524,7 @@ extension BaseTidepoolManager {
             switch doseResult {
             case .success:
                 info(.tidepool, "Uploaded \(insulinDoseEvents.count) dose entries to Tidepool")
-                let insulinEvents = events.filter {
-                    $0.type == .tempBasal || $0.type == .tempBasalDuration || $0.type == .bolus
-                }
-                await updateInsulinAsUploaded(insulinEvents)
+                await updateInsulinAsUploaded(submitted)
             case let .failure(error):
                 warning(.tidepool, "Tidepool upload of \(insulinDoseEvents.count) dose entries failed", error: error)
             }
@@ -562,17 +548,23 @@ extension BaseTidepoolManager {
     }
 
     private func updateInsulinAsUploaded(_ insulin: [PumpHistoryEvent]) async {
+        guard !insulin.isEmpty else { return }
         let context = CoreDataStack.shared.newTaskContext()
         context.name = "updateInsulinAsUploaded"
         await context.perform {
-            let ids = insulin.map(\.id) as NSArray
+            PumpEventStored.doseCommitLock.lock()
+            defer { PumpEventStored.doseCommitLock.unlock() }
+            context.mergePolicy = NSErrorMergePolicy
+            let sent = Dictionary(insulin.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            let ids = Array(sent.keys) as NSArray
             let fetchRequest: NSFetchRequest<PumpEventStored> = PumpEventStored.fetchRequest()
             fetchRequest.predicate = NSPredicate(format: "id IN %@", ids)
 
             do {
                 let results = try context.fetch(fetchRequest)
                 for result in results {
-                    result.isUploadedToTidepool = true
+                    guard let id = result.id, let snapshot = sent[id] else { continue }
+                    result.acknowledgeUpload(snapshot, to: .tidepool)
                 }
 
                 guard context.hasChanges else { return }
@@ -629,138 +621,47 @@ extension BaseTidepoolManager {
         return insulinType(for: event.insulinType)
     }
 
-    private func processTempBasalEvent(
-        _ event: PumpHistoryEvent,
-        existingTempBasalEntries: [PumpEventStored]
-    ) -> [DoseEntry] {
-        var insulinDoseEvents: [DoseEntry] = []
-
-        // Caller (uploadDose) already executes within context.perform, so we run directly here
-        guard let duration = event.duration, let amount = event.amount,
-              let currentBasalRate = getCurrentBasalRate()
-        else {
-            return insulinDoseEvents
-        }
-        // pump-reported delivery wins; rate x duration is the fallback
-        let value = event.deliveredUnits ?? (Decimal(duration) / 60.0) * amount
-
-        // Find the corresponding temp basal entry in existingTempBasalEntries
-        if let matchingEntryIndex = existingTempBasalEntries.firstIndex(where: { $0.timestamp == event.timestamp }) {
-            // Check for a predecessor (the entry before the matching entry)
-            let predecessorIndex = matchingEntryIndex - 1
-            if predecessorIndex >= 0 {
-                let predecessorEntry = existingTempBasalEntries[predecessorIndex]
-                if let predecessorTimestamp = predecessorEntry.timestamp,
-                   let predecessorEntrySyncIdentifier = predecessorEntry.id
-                {
-                    let predecessorEndDate = predecessorTimestamp
-                        .addingTimeInterval(TimeInterval(
-                            Int(predecessorEntry.tempBasal?.duration ?? 0) *
-                                60
-                        )) // parse duration to minutes
-
-                    // If the predecessor's end date is later than the current event's start date, adjust it
-                    if predecessorEndDate > event.timestamp {
-                        let adjustedEndDate = event.timestamp
-                        let adjustedDuration = adjustedEndDate.timeIntervalSince(predecessorTimestamp)
-                        // a finalized row already reports what the truncated span delivered
-                        let adjustedDeliveredUnits = predecessorEntry.tempBasal?.deliveredUnits
-                            .map { Double(truncating: $0) }
-                            ?? (adjustedDuration / 3600) * Double(truncating: predecessorEntry.tempBasal?.rate ?? 0)
-
-                        // Create updated predecessor dose entry
-                        let updatedPredecessorEntry = DoseEntry(
-                            type: .tempBasal,
-                            startDate: predecessorTimestamp,
-                            endDate: adjustedEndDate,
-                            value: adjustedDeliveredUnits,
-                            unit: .units,
-                            decisionId: nil,
-                            deliveredUnits: adjustedDeliveredUnits,
-                            syncIdentifier: predecessorEntrySyncIdentifier,
-                            insulinType: insulinType(for: predecessorEntry.insulinType),
-                            automatic: true,
-                            manuallyEntered: false,
-                            isMutable: false
-                        )
-                        // Add the updated predecessor entry to the result
-                        insulinDoseEvents.append(updatedPredecessorEntry)
-                    }
-                }
-            }
-
-            // Create a new dose entry for the current event
-            let currentEndDate = event.timestamp.addingTimeInterval(TimeInterval(minutes: Double(duration)))
-            let newDoseEntry = DoseEntry(
-                type: .tempBasal,
-                startDate: event.timestamp,
-                endDate: currentEndDate,
-                value: Double(value),
-                unit: .units,
-                decisionId: nil,
-                deliveredUnits: Double(value),
-                syncIdentifier: event.id,
-                scheduledBasalRate: LoopQuantity(
-                    unit: .internationalUnitsPerHour,
-                    doubleValue: Double(currentBasalRate.rate)
-                ),
-                insulinType: insulinType(for: event),
-                automatic: true,
-                manuallyEntered: false,
-                isMutable: false
-            )
-            // Add the new event entry to the result
-            insulinDoseEvents.append(newDoseEntry)
-        }
-
-        return insulinDoseEvents
+    static func makeTempBasalDose(
+        event: PumpHistoryEvent,
+        currentBasalRate: BasalProfileEntry,
+        insulinType: InsulinType?,
+        end: Date? = nil
+    ) -> DoseEntry? {
+        guard let duration = event.duration, event.amount != nil else { return nil }
+        let endDate = end ?? event.timestamp.addingTimeInterval(event.deliveryInterval ?? Double(duration) * 60)
+        guard endDate >= event.timestamp else { return nil }
+        let value = PumpEventStored.BasalUpload(event: event, end: endDate, requested: true).units
+        return DoseEntry(
+            type: .tempBasal,
+            startDate: event.timestamp,
+            endDate: endDate,
+            value: value,
+            unit: .units,
+            decisionId: nil,
+            deliveredUnits: Double(value),
+            syncIdentifier: event.id,
+            scheduledBasalRate: LoopQuantity(
+                unit: DoseEntry.unitsPerHour,
+                doubleValue: Double(currentBasalRate.rate)
+            ),
+            insulinType: insulinType,
+            automatic: true,
+            manuallyEntered: false,
+            isMutable: false
+        )
     }
 
-    private func getCurrentBasalRate() -> BasalProfileEntry? {
-        let now = Date()
-        let calendar = Calendar.current
-
-        let basalEntries = storage.retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self)
+    private func basalRate(at date: Date) -> BasalProfileEntry? {
+        let entries = storage.retrieve(OpenAPS.Settings.basalProfile, as: [BasalProfileEntry].self)
             ?? [BasalProfileEntry](from: OpenAPS.defaults(for: OpenAPS.Settings.basalProfile))
             ?? []
+        return Self.basalRate(at: date, in: entries)
+    }
 
-        var currentRate: BasalProfileEntry = basalEntries[0]
-
-        for (index, entry) in basalEntries.enumerated() {
-            guard let entryTime = TherapySettingsUtil.parseTime(entry.start) else {
-                warning(.settings, "Basal profile entry has invalid start time \(entry.start)")
-                continue
-            }
-
-            let entryComponents = calendar.dateComponents([.hour, .minute, .second], from: entryTime)
-            let entryStartTime = calendar.date(
-                bySettingHour: entryComponents.hour!,
-                minute: entryComponents.minute!,
-                second: entryComponents.second!,
-                of: now
-            )!
-
-            let entryEndTime: Date
-            if index < basalEntries.count - 1,
-               let nextEntryTime = TherapySettingsUtil.parseTime(basalEntries[index + 1].start)
-            {
-                let nextEntryComponents = calendar.dateComponents([.hour, .minute, .second], from: nextEntryTime)
-                entryEndTime = calendar.date(
-                    bySettingHour: nextEntryComponents.hour!,
-                    minute: nextEntryComponents.minute!,
-                    second: nextEntryComponents.second!,
-                    of: now
-                )!
-            } else {
-                entryEndTime = calendar.date(byAdding: .day, value: 1, to: entryStartTime)!
-            }
-
-            if now >= entryStartTime, now < entryEndTime {
-                currentRate = entry
-            }
-        }
-
-        return currentRate
+    static func basalRate(at date: Date, in entries: [BasalProfileEntry]) -> BasalProfileEntry? {
+        let calendar = Calendar.current
+        let minute = calendar.component(.hour, from: date) * 60 + calendar.component(.minute, from: date)
+        return entries.filter { (0...minute).contains($0.minutes) }.max { $0.minutes < $1.minutes }
     }
 }
 

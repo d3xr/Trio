@@ -35,7 +35,7 @@ extension Home.StateModel {
         }
     }
 
-    @MainActor private func updateEnactedDeterminationFromController() {
+    @MainActor func updateEnactedDeterminationFromController() {
         guard let objects = enactedDeterminationController.fetchedObjects else { return }
         determinationsFromPersistence = objects
     }

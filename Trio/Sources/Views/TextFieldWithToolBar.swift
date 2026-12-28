@@ -20,9 +20,11 @@ public struct TextFieldWithToolBar: View {
     var initialFocus: Bool
     var unitsText: String?
     var unitsTextColor: Color
+    var onUserEdit: (() -> Void)?
 
     @FocusState private var isFocused: Bool
     @State private var localText: String = ""
+    @State private var pendingKeyboardText: String?
     // State flag to track if the field was intentionally cleared to zero
     @State private var isZeroCleared: Bool = false
 
@@ -44,7 +46,8 @@ public struct TextFieldWithToolBar: View {
         nextTextField: (() -> Void)? = nil,
         initialFocus: Bool = false,
         unitsText: String? = nil,
-        unitsTextColor: Color = .secondary
+        unitsTextColor: Color = .secondary,
+        onUserEdit: (() -> Void)? = nil
     ) {
         _text = text
         self.placeholder = placeholder
@@ -65,11 +68,16 @@ public struct TextFieldWithToolBar: View {
         self.initialFocus = initialFocus
         self.unitsText = unitsText
         self.unitsTextColor = unitsTextColor
+        self.onUserEdit = onUserEdit
     }
 
     public var body: some View {
         HStack {
-            TextField(placeholder, text: $localText)
+            TextField(placeholder, text: Binding(get: { localText }, set: { value in
+                guard value != localText else { return }
+                if onUserEdit != nil { pendingKeyboardText = value }
+                localText = value
+            }))
                 .focused($isFocused)
                 .multilineTextAlignment(textAlignment)
                 .foregroundColor(textColor)
@@ -79,7 +87,7 @@ public struct TextFieldWithToolBar: View {
                         ToolbarItemGroup(placement: .keyboard) {
                             Button(action: {
                                 localText = ""
-                                text = 0
+                                setText(0, userEdited: true)
                                 isZeroCleared = true // Mark as cleared to prevent showing "0"
                                 textDidChange?(0)
                             }) {
@@ -141,6 +149,8 @@ public struct TextFieldWithToolBar: View {
                     }
                 }
                 .onChange(of: localText) { oldValue, newValue in
+                    let userEdited = pendingKeyboardText == newValue
+                    pendingKeyboardText = nil
                     // Reset zero-cleared state as soon as user starts typing anything
                     if !newValue.isEmpty {
                         isZeroCleared = false
@@ -154,7 +164,7 @@ public struct TextFieldWithToolBar: View {
                         // e.g., "10.1" -> "10." - Keep decimal separator without adding trailing zero
                         if newValue.hasSuffix(decimalSeparator) {
                             if let decimal = Decimal(string: newValue + "0", locale: numberFormatter.locale) {
-                                text = decimal
+                                setText(decimal, userEdited: userEdited)
                                 textDidChange?(decimal)
                             }
                             return
@@ -174,7 +184,7 @@ public struct TextFieldWithToolBar: View {
                                 localText = newParts[0] + decimalSeparator + "0"
 
                                 if let decimal = Decimal(string: localText, locale: numberFormatter.locale) {
-                                    text = decimal
+                                    setText(decimal, userEdited: userEdited)
                                     textDidChange?(decimal)
                                 }
                                 return
@@ -183,7 +193,7 @@ public struct TextFieldWithToolBar: View {
                     }
 
                     // Process normal text input changes
-                    handleTextChange(oldValue, newValue)
+                    handleTextChange(oldValue, newValue, userEdited: userEdited)
                 }
                 .onChange(of: text) { oldValue, newValue in
                     // Handle external changes to the text binding
@@ -223,10 +233,16 @@ public struct TextFieldWithToolBar: View {
         }
     }
 
-    private func handleTextChange(_ oldValue: String, _ newValue: String) {
+    private func setText(_ value: Decimal, userEdited: Bool) {
+        let changed = text != value
+        text = value
+        if userEdited && changed { onUserEdit?() }
+    }
+
+    private func handleTextChange(_ oldValue: String, _ newValue: String, userEdited: Bool) {
         // Handle empty input (clear operation)
         if newValue.isEmpty {
-            text = 0
+            setText(0, userEdited: userEdited)
             isZeroCleared = true
             textDidChange?(0)
             return
@@ -235,7 +251,9 @@ public struct TextFieldWithToolBar: View {
         // Remove leading zeros except for decimal values (e.g., "0.5")
         // This prevents inputs like "01", "0123", etc. but allows "0.5"
         if newValue.count > 1 && newValue.hasPrefix("0") && !newValue.hasPrefix("0" + (numberFormatter.decimalSeparator ?? ".")) {
-            localText = String(newValue.dropFirst())
+            let trimmed = String(newValue.dropFirst())
+            if userEdited { pendingKeyboardText = trimmed }
+            localText = trimmed
             return
         }
 
@@ -290,12 +308,12 @@ public struct TextFieldWithToolBar: View {
         if let decimal = Decimal(string: processedText, locale: numberFormatter.locale) {
             if let maxValue = maxValue, decimal > maxValue {
                 // Cap at maximum allowed value
-                text = maxValue
+                setText(maxValue, userEdited: userEdited)
                 localText = numberFormatter.string(from: maxValue as NSNumber) ?? ""
                 isZeroCleared = false
             } else {
                 // Accept valid input and update binding
-                text = decimal
+                setText(decimal, userEdited: userEdited)
 
                 // Update zero-cleared state based on the value
                 isZeroCleared = (decimal == 0) && localText.isEmpty

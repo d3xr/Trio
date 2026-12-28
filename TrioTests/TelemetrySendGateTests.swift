@@ -168,7 +168,7 @@ import Testing
             AppAttestClient.appID(teamID: "ABC123", bundleID: "com.example.custom-fork") ==
                 "ABC123.com.example.custom-fork"
         )
-        #expect(AppAttestClient.appID(teamID: "$(DEVELOPMENT_TEAM)", bundleID: "org.example.trio") == nil)
+        #expect(AppAttestClient.appID(teamID: "$(DEVELOPER_TEAM)", bundleID: "org.example.trio") == nil)
         #expect(AppAttestClient.appID(teamID: "ABC123", bundleID: "com..example") == nil)
     }
 

@@ -362,7 +362,7 @@ extension Treatments {
                 }
                 Spacer()
                 Button {
-                    state.amount = state.insulinCalculated
+                    state.useRecommendedBolusAmount()
                 } label: {
                     HStack {
                         Text(state.insulinCalculated.formatted(.insulin))
@@ -398,7 +398,8 @@ extension Treatments {
                     showArrows: true,
                     previousTextField: { focusedField = previousField(from: .bolus) },
                     nextTextField: { focusedField = nextField(from: .bolus) },
-                    unitsText: String(localized: "U", comment: "Units for bolus amount")
+                    unitsText: String(localized: "U", comment: "Units for bolus amount"),
+                    onUserEdit: { state.markBolusAmountEnteredManually() }
                 ).focused($focusedField, equals: .bolus)
                     .onChange(of: state.amount) {
                         Task {
@@ -708,13 +709,14 @@ extension Treatments {
         /// xmark.app cancel, gradient progress bar overlaid at the bottom.
         @ViewBuilder private var bolusInProgressView: some View {
             let progress = state.bolusProgress ?? 0
-            let bolusTotal = state.lastPumpBolus?.bolus?.amount as Decimal?
-            let bolusFraction = (bolusTotal ?? 0) * progress
+            let amounts = trioBolusProgress(
+                programmedAmount: state.lastPumpBolus?.bolus?.programmedAmount as Decimal?,
+                actualAmount: state.lastPumpBolus?.bolus?.amount as Decimal?, progress: progress)
             let bolusString: String = {
-                guard let bolusTotal = bolusTotal else { return String(localized: "Bolus In Progress...") }
-                return (bolusProgressFormatter.string(from: bolusFraction as NSNumber) ?? "0")
+                guard let amounts else { return String(localized: "Bolus In Progress...") }
+                return (bolusProgressFormatter.string(from: amounts.delivered as NSNumber) ?? "0")
                     + String(localized: " of ", comment: "Bolus string partial message: 'x U of y U' in home view")
-                    + bolusTotal.formatted(.insulin)
+                    + amounts.total.formatted(.insulin)
                     + String(localized: " U", comment: "Insulin unit")
             }()
             let bolusLabel = state.bolusStatus == .inProgress ? String(localized: "Bolusing") : String(localized: "Initiating…")

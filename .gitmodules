@@ -65,3 +65,6 @@
 	path = TandemKit
 	url = https://github.com/jwoglom/TandemKit.git
 	branch = dev
+[submodule "Walnut"]
+	path = Vendor/Walnut
+	url = https://github.com/d3xr/walnut.git
