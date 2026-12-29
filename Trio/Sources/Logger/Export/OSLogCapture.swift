@@ -25,6 +25,7 @@ enum OSLogCapture {
         "LibreTransmitterManagerV3": ["com.loopkit.LibreTransmitter", "com.loopkit.libre"],
         "LibreLoopCGMManager": ["org.loopkit.LibreLoop"],
         "SyaiCGMManager": ["org.loopkit.SyaiKit"],
+        "AnytimeCGMManager": ["org.nightscout.trio.AnytimeKit"],
         "DexShareClient": ["com.loopkit.ShareClient"]
     ]
 

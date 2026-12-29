@@ -1,6 +1,8 @@
 // The *UI modules are imported for the CGMManagerUI/PumpManagerUI conformances they declare; without them the
 // manager types in this file are not usable as picker entries.
 import AccuChekKit
+import AnytimeKit
+import AnytimeKitUI
 import DanaKit
 import EversenseKit
 import Foundation
@@ -41,6 +43,7 @@ enum DeviceCatalog {}
 /// Section grouping for the device picker.
 enum DeviceManufacturer: CaseIterable {
     case abbott
+    case anytime
     case dexcom
     case insulet
     case medtronic
@@ -59,6 +62,7 @@ enum DeviceManufacturer: CaseIterable {
     var displayName: String {
         switch self {
         case .abbott: return "Abbott"
+        case .anytime: return "Anytime"
         case .dexcom: return "Dexcom"
         case .insulet: return "Insulet"
         case .medtronic: return "Medtronic"
@@ -408,6 +412,14 @@ extension DeviceCatalog {
             manufacturer: .syai,
             name: "Syai Ultra",
             icon: .uiBundle(identifier: "org.loopkit.SyaiKitUI", asset: "sensor")
+        ),
+
+        CGMCatalogEntry(
+            .managed(AnytimeCGMManager.self, id: "AnytimeCGMManager"),
+            manufacturer: .anytime,
+            name: "Anytime",
+            supportedModels: ["CT2", "CT3", "CT4", "CT5"],
+            icon: .trio(asset: "anytime_cgm")
         ),
 
         // Trio++ CGM

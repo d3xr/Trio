@@ -23,7 +23,8 @@ import UIKit
         "SyaiKit.SyaiCGMManager": "SyaiCGMManager",
         String(reflecting: TrioPlusOttaiCGMManager.self): "TrioPlusOttaiCGM",
         String(reflecting: TrioPlusGS1CGMManager.self): "TrioPlusGS1CGM",
-        String(reflecting: TrioPlusAidexCGMManager.self): "TrioPlusAidexCGM"
+        String(reflecting: TrioPlusAidexCGMManager.self): "TrioPlusAidexCGM",
+        "AnytimeKit.AnytimeCGMManager": "AnytimeCGMManager"
     ]
 
     // MARK: - Integrity
@@ -102,6 +103,13 @@ import UIKit
                 "CGMType.\(type.rawValue) is missing from the catalog"
             )
         }
+    }
+
+    @Test("Anytime is served by AnytimeKit") func testAnytimeIsServedByAnytimeKit() {
+        let entry = DeviceCatalog.cgmEntry(id: "AnytimeCGMManager")
+        #expect(entry?.name == "Anytime")
+        #expect(entry?.manufacturer == .anytime)
+        #expect(entry?.managerType != nil, "Anytime must be a .managed entry")
     }
 
     // MARK: - Picker presentation

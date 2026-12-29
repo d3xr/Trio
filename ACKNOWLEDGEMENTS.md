@@ -18,6 +18,17 @@ The xDrip4iOS icon in CGM Settings is the unmodified
 from xDrip4iOS 7.0.0. The source project is released under the
 [GNU General Public License v3.0](https://github.com/JohanDegraeve/xdripswift/blob/7.0.0/LICENSE).
 
+## Anytime / Yuwell CGM driver
+
+`AnytimeKit/Sources/AnytimeKit/Drivers/Anytime/` is a Swift port of the Anytime/Yuwell BLE
+protocol, calibration algorithm and QR-code parser from
+[JugglucoNG](https://github.com/ctqvva/JugglucoNG)
+(`Common/src/main/java/tk/glucodata/drivers/anytime/`) and
+[iGlucco](https://github.com/ctqvva/iglucco) (`Packages/SensorKit`,
+`Services/Bluetooth/Anytime/`). JugglucoNG is released under the GNU General Public License
+v3.0; the port is distributed here under Trio's AGPL-3.0-or-later licence. The CT2/CT4 frame and
+algorithm conformance vectors come from the published reference implementation.
+
 ## Alarm and alert sounds
 
 The themed alarm sets (`acoustic_*.caf`, `electronic_*.caf`) and the one-off

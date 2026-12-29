@@ -1,4 +1,5 @@
 import AccuChekKit
+import AnytimeKit
 import Combine
 import CoreData
 import EversenseKit
@@ -992,6 +993,9 @@ extension Home {
             case let syai as SyaiCGMManager:
                 return syai.sensorExpirationDate
 
+            case let anytime as AnytimeCGMManager:
+                return anytime.sensorExpirationDate
+
             default:
                 return nil
             }
@@ -1033,6 +1037,9 @@ extension Home {
 
             case let syai as SyaiCGMManager:
                 return syai.sensorWarmupEndDate
+
+            case let anytime as AnytimeCGMManager:
+                return anytime.sensorWarmupEndDate
 
             default:
                 return nil
