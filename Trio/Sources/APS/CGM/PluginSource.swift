@@ -1,4 +1,5 @@
 import AccuChekKit
+import AnytimeKit
 import Combine
 import EversenseKit
 import Foundation
@@ -374,6 +375,10 @@ extension PluginSource: CGMManagerDelegate {
                 sensorActivatedAt = cgmTransmitterManager.state.activatedAt
                 sensorStartDate = cgmTransmitterManager.state.activatedAt
                 sensorTransmitterID = cgmTransmitterManager.state.mac
+            } else if let cgmTransmitterManager = cgmManager as? AnytimeCGMManager {
+                sensorActivatedAt = cgmTransmitterManager.state.sensorStartDate
+                sensorStartDate = cgmTransmitterManager.state.sensorStartDate
+                sensorTransmitterID = cgmTransmitterManager.state.sensorSerial
             } else if let trioPlusManager = cgmManager as? TrioPlusCGMManager {
                 // Only a start reported by the sensor itself, never the time a button was pressed.
                 // Snapshot: this runs on processQueue while the controller lives on main.

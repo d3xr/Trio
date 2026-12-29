@@ -118,6 +118,15 @@ import Testing
                 ["sensorInfo": ["serialNumber": "SYNACC0001"], "pinCode": "987654"],
                 "serialNumber: SYNACC0001 pin 987654",
                 "serialNumber: <cgm-serial-1> pin <secret-1>"
+            ),
+            (
+                "AnytimeCGMManager",
+                [
+                    "sensorSerial": "SYNANY0001",
+                    "pairedPeripheralID": "6C3F5A1E-0000-4000-8000-1234567890AB"
+                ],
+                "serial SYNANY0001 peripheral 6C3F5A1E-0000-4000-8000-1234567890AB",
+                "serial <cgm-serial-1> peripheral <device-1>"
             )
         ]
         for (plugin, rawState, input, expected) in cases {

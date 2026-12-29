@@ -122,6 +122,7 @@ trailingClosures \
 --exclude AccuChekKit \
 --exclude EversenseKit \
 --exclude SyaiKit \
+--exclude AnytimeKit \
 --exclude G6SensorKit \
 --exclude Vendor \
 --exclude TrioPlusCGM \

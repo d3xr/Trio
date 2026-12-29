@@ -88,6 +88,10 @@ struct SensitiveValues {
             (["aesKey"], .secret),
             (["accessToken"], .secret),
             (["refreshToken"], .secret)
+        ],
+        "AnytimeCGMManager": [
+            (["sensorSerial"], .cgmSerial),
+            (["pairedPeripheralID"], .device)
         ]
     ]
 
